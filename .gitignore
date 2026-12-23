@@ -1,0 +1,11 @@
+node_modules/
+dist/
+dist-electron/
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+.env
+.tmp-*/
+tmp????????/
+.m4-visual-frame-*/
