@@ -6,36 +6,52 @@
 Electron + React + TypeScript
              │ narrow preload IPC
              ▼
-Python FastAPI application
+Python FastAPI application (SQLite persistence)
              │ EditingEngine interface
              ▼
-PremiereUxpEngine adapter ── local HTTP/HTTPS contract ── future UXP panel
-                                                               │
-                                                               ▼
-                                                       Premiere Pro 25.6+
+PremiereUxpEngine adapter ── local HTTP contract ── Premiere CEP 11 panel (premiere-cep/)
+                                                        └─ Premiere Pro 2023+ (ExtendScript ES3)
+                                                 ── Premiere UXP panel (premiere-uxp/, isolated)
+                                                        └─ Premiere Pro 25.6+
 ```
 
-The AI pipeline should depend on `EditingEngine` in `backend/app/engines/base.py`, not on Premiere objects. `PremiereUxpEngine` isolates engine status and command handoff. A second engine can implement that interface without changing the desktop renderer or AI-facing service contract.
+The AI pipeline depends on `EditingEngine` in `backend/app/engines/base.py`, not on Premiere objects. Both the active **CEP 11** panel (`premiere-cep/`) and the isolated **UXP** panel (`premiere-uxp/`) talk to the same backend contract.
 
-## Backend/UXP contract
+## Backend / panel HTTP contract
 
-The backend binds to `127.0.0.1:8008`. JSON endpoints:
+The backend binds to `127.0.0.1:8008`. Commands, execution jobs, operations, project links, quality reports, and delivery history persist in SQLite (`backend/app/storage/database.py`).
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /editing-engine/status` | Report whether a recent UXP heartbeat was received and report host/plugin versions. |
-| `POST /editing-engine/uxp/heartbeat` | UXP panel sends `{"plugin_version":"…","host_version":"…"}`. |
-| `POST /editing-engine/commands` | Application submits a high-level operation and local media paths. Returns a queued command or `503` if the UXP panel has not connected. |
-| `GET /editing-engine/uxp/commands/next` | UXP panel polls for one queued command. |
-| `POST /editing-engine/commands/{id}/result` | UXP panel returns `{"success":true|false,"message":"…"}`. |
-| `GET /editing-engine/commands/{id}` | Application polls command status and result. |
+| `GET /editing-engine/status` | Report connection status, active bridge (`premiere_cep` or `premiere_uxp`), host/plugin versions, project GUID, authorized media paths, and capabilities. |
+| `POST /editing-engine/plugin/heartbeat` | Neutral heartbeat endpoint (used by `premiere-cep/` with `bridge_type: "premiere_cep"`). |
+| `POST /editing-engine/uxp/heartbeat` | Legacy/UXP heartbeat alias (kept intact for `premiere-uxp/`). |
+| `GET /editing-engine/plugin/commands/next` | Neutral command polling endpoint (used by `premiere-cep/`). |
+| `GET /editing-engine/uxp/commands/next` | Legacy/UXP command polling alias (kept intact for `premiere-uxp/`). |
+| `POST /editing-engine/commands` | Submit a capability-gated command directly (returns `503` if disconnected, `400` if capability missing). |
+| `POST /editing-engine/commands/{id}/progress` | Report running command progress (`0..100`). |
+| `POST /editing-engine/commands/{id}/result` | Post `{"success": true|false, "message": "…", "result": {...}}`. |
+| `GET /editing-engine/commands/{id}` | Inspect command status and confirmed result. |
+| `POST /editing-engine/plans/{revision_id}/execute` | Compile an approved plan and enqueue dependency-ordered execution operations. |
+| `GET /editing-engine/projects/{project_id}/jobs` | List execution jobs and operation statuses for a project. |
+| `POST /editing-engine/jobs/{job_id}/cancel` | Cancel queued (non-running) execution jobs safely. |
+| `GET/POST /editing-engine/projects/{project_id}/premiere-link` | Link an app project to the active Premiere project GUID. |
 
-The initial high-level operation name is `execute_test_edit`; its parameters are `media_paths` (array of local absolute paths), `start_seconds` (nonnegative number), and optional `end_seconds` (greater than the start). This is an application-to-plugin contract, not a claim about Adobe DOM method names. The UI does not submit it until the UXP plugin has been implemented and tested.
+Command statuses are `queued`, `running`, `succeeded`, and `failed`. On backend restart, interrupted `queued` operations are cancelled and in-flight `running` operations are marked `failed` without auto-requeueing so Premiere projects are never modified twice silently.
 
-Command status values are `queued`, `running`, `succeeded`, and `failed`. These endpoints currently hold in-memory state; pending work is lost when FastAPI restarts. There is no UXP panel implementation in this repository yet.
+## Supported panel operations
 
-## UXP networking constraints
+Both `premiere-cep/` and `premiere-uxp/` implement capability-gated handlers for:
 
-Adobe documents UXP `fetch()` with a manifest network permission allow-list. UXP network calls also need backend CORS behavior that matches the origin Premiere sends; that origin and the request flow need validation inside Premiere before setting a restrictive allow-list. No broad CORS policy is enabled here. Adobe documents that Premiere on macOS restricts `http://` URLs, so the future macOS local bridge must use HTTPS or another supported transport verified in Premiere. This localhost HTTP contract is therefore prepared for Windows development only, not represented as cross-platform complete.
+- `project_info`
+- `sequence_list`
+- `media_import`
+- `sequence_create`
+- `clip_place`
+- `export` (`exportAsMediaDirect` in CEP; `EncoderManager.exportSequence` in UXP)
 
-The future plugin must declare the supported Premiere host and minimum version in its UXP manifest, and should use only Premiere DOM calls confirmed in Adobe's API reference for that version. No Premiere API calls or plugin entry points have been added in this migration.
+Additional plan operations emitted by `compiler.py` (`b_roll_place`, `transition`, `audio_adjust`, `text_overlay`, `captions`, `silence_removal`, `clip_rearrange`, `vertical_reframe`) are preflight-blocked until corresponding handlers are added.
+
+## Networking and CORS
+
+The API binds exclusively to loopback (`127.0.0.1:8008`) and enables CORS (`allow_origins=["*"]`) so Chromium-based CEP (`file://`) and isolated UXP (`uxp://plugin`) panel origins can send JSON requests and preflights. For future macOS UXP support, note that Adobe restricts `http://` in UXP on macOS (CEP does not have that restriction).

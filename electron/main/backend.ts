@@ -87,7 +87,7 @@ export async function getEditingEngineStatus(): Promise<EditingEngineStatus> {
     if (!response.ok) throw new Error(`Backend returned HTTP ${response.status}`);
     return await response.json() as EditingEngineStatus;
   } catch (error) {
-    return { engine: "premiere_uxp", connected: false, message: error instanceof Error ? error.message : "Could not reach the Premiere UXP bridge." };
+    return { engine: "premiere_cep", connected: false, message: error instanceof Error ? error.message : "Could not reach the Premiere bridge." };
   }
 }
 

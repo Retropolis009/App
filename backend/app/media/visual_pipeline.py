@@ -12,6 +12,7 @@ def analyze_scenes(
     *, asset: dict[str, Any], scene_detection: dict[str, Any], keyframes: list[str],
     provider: VisualAnalysisProvider, sample_every: int = 1, max_frames: int = 80,
     transcript: dict[str, Any] | None = None, progress: Any = None, cached_scenes: list[dict[str, Any]] | None = None,
+    on_api_call: Any = None,
 ) -> list[dict[str, Any]]:
     metadata = asset.get("metadata") or {}
     duration = float(metadata.get("duration") or 0)
@@ -70,11 +71,14 @@ def analyze_scenes(
     }
     for index, (scene_index, start, end, timestamp, frame_path) in enumerate(selected, start=1):
         cached = results.get(scene_index)
-        if cached and abs(float(cached.get("frame_timestamp_seconds", -1000)) - timestamp) < 0.01 and cached.get("frame_path") == str(frame_path):
+        expected_detail = getattr(provider, "detail", "high")
+        if cached and abs(float(cached.get("frame_timestamp_seconds", -1000)) - timestamp) < 0.01 and cached.get("frame_path") == str(frame_path) and cached.get("detail", "high") == expected_detail:
             if progress:
                 progress(index, len(selected), [results[key] for key in sorted(results)])
             continue
         visual = provider.analyze_frame(frame_path, timestamp)
+        if on_api_call:
+            on_api_call()
         spoken_text = " ".join(
             str(item.get("text", "")).strip()
             for item in transcript_segments
@@ -86,6 +90,7 @@ def analyze_scenes(
             "end_seconds": end,
             "frame_timestamp_seconds": timestamp,
             "frame_path": str(frame_path),
+            "detail": expected_detail,
             **visual,
             "spoken_text": spoken_text,
             "speech_present": bool(spoken_text) if transcript and transcript.get("status") == "completed" else None,

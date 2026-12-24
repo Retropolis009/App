@@ -10,6 +10,10 @@ from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from app.config import load_local_env
+
+load_local_env()
+
 
 class TranscriptionProvider(Protocol):
     name: str
@@ -37,8 +41,9 @@ class OpenAITranscriptionProvider:
         return bool(self.api_key.strip())
 
     def transcribe_file(self, path: Path, language: str | None = None) -> dict[str, Any]:
+        language = language or os.getenv("TRANSCRIPTION_LANGUAGE", "").strip() or None
         if not self.configured:
-            raise TranscriptionError("OpenAI transcription is not configured. Set OPENAI_API_KEY in the environment and restart the desktop app.")
+            raise TranscriptionError("OpenAI transcription is not configured. Set OPENAI_API_KEY in Windows environment variables or the project .env file, then restart the desktop app.")
         if not path.is_file():
             raise TranscriptionError(f"Audio file is missing: {path}")
         if path.stat().st_size > self.max_file_bytes:
@@ -71,6 +76,8 @@ class OpenAITranscriptionProvider:
                     payload = json.loads(response.read().decode("utf-8"))
                 if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
                     raise TranscriptionError("OpenAI returned an unexpected transcription response.")
+                if self.model != "whisper-1" and not payload.get("segments") and not payload.get("words"):
+                    raise TranscriptionError(f"Model '{self.model}' did not return timestamps required for editing. Use whisper-1 until its Feb 26, 2027 shutdown or set OPENAI_TRANSCRIPTION_PROVIDER=faster-whisper.")
                 return payload
             except HTTPError as error:
                 detail = self._error_detail(error.read())
@@ -99,3 +106,43 @@ class OpenAITranscriptionProvider:
         except (ValueError, AttributeError):
             pass
         return data.decode("utf-8", errors="replace")[:800] or "No error detail was returned."
+
+
+class FasterWhisperProvider:
+    """Optional local adapter with the same timestamped response contract."""
+    name = "faster-whisper"
+
+    def __init__(self):
+        self.model = os.getenv("FASTER_WHISPER_MODEL", "small")
+        self._loaded_model = None
+
+    @property
+    def configured(self) -> bool:
+        try:
+            import faster_whisper  # noqa: F401
+            return True
+        except ImportError:
+            return False
+
+    def transcribe_file(self, path: Path, language: str | None = None) -> dict[str, Any]:
+        language = language or os.getenv("TRANSCRIPTION_LANGUAGE", "").strip() or None
+        try:
+            from faster_whisper import WhisperModel
+        except ImportError as error:
+            raise TranscriptionError("Local transcription needs faster-whisper. Install it in the backend environment or set OPENAI_TRANSCRIPTION_PROVIDER=openai.") from error
+        if self._loaded_model is None:
+            self._loaded_model = WhisperModel(self.model, device=os.getenv("FASTER_WHISPER_DEVICE", "cpu"), compute_type=os.getenv("FASTER_WHISPER_COMPUTE_TYPE", "int8"))
+        segments, info = self._loaded_model.transcribe(str(path), language=language, word_timestamps=True, vad_filter=False)
+        segment_rows, word_rows, text_rows = [], [], []
+        for segment in segments:
+            text_rows.append(segment.text.strip())
+            segment_rows.append({"start": float(segment.start), "end": float(segment.end), "text": segment.text.strip()})
+            for word in segment.words or []:
+                word_rows.append({"start": float(word.start), "end": float(word.end), "word": word.word, "speaker_id": None})
+        return {"text": " ".join(text_rows).strip(), "segments": segment_rows, "words": word_rows, "language": info.language}
+
+
+def transcription_provider() -> OpenAITranscriptionProvider | FasterWhisperProvider:
+    if os.getenv("OPENAI_TRANSCRIPTION_PROVIDER", "openai").strip().lower() in {"faster-whisper", "local", "faster_whisper"}:
+        return FasterWhisperProvider()
+    return OpenAITranscriptionProvider()

@@ -6,6 +6,7 @@ declare global {
   interface Window {
     electronApi: {
       getBackendStatus(): Promise<BackendStatus>;
+      controlWindow(action: "minimize" | "toggle-maximize" | "close"): Promise<void>;
       getEditingEngineStatus(): Promise<EditingEngineStatus>;
       selectMedia(mode: "files" | "folder"): Promise<string[]>;
       mediaRequest<T>(route: string, method?: string, body?: unknown, timeoutMs?: number): Promise<T>;

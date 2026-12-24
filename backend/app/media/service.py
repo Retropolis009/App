@@ -1,4 +1,5 @@
 import os
+import json
 import threading
 from pathlib import Path
 from typing import Any
@@ -7,12 +8,13 @@ from app.media.analysis import detect_scenes, extract_audio, extract_keyframes
 from app.media.probe import probe_media
 from app.media.segmentation import segments_from_scenes
 from app.media.thumbnails import generate_thumbnail
-from app.media.transcription import OpenAITranscriptionProvider
+from app.media.transcription import OpenAITranscriptionProvider, transcription_provider
 from app.media.transcription_pipeline import transcribe_audio_file
 from app.media.visual_pipeline import analyze_scenes
 from app.media.visual_provider import OpenAIVisualProvider
 from app.media.editing_plan_pipeline import build_media_context, generate_valid_plan
 from app.media.editing_plan_provider import OpenAIEditingPlanProvider
+from app.media.speakers import diarize_multitrack, diarize_pyannote
 from app.storage.database import Database
 
 VIDEO = {".mp4", ".mov", ".mxf", ".avi", ".m4v", ".mkv", ".webm", ".mpg", ".mpeg", ".wmv"}
@@ -33,6 +35,50 @@ class MediaService:
         self.thumbnails, self.analysis_dir = storage / "thumbnails", storage / "analysis"
         self._lock = threading.Lock()
         self._running: set[str] = set()
+        self.sync_dir = storage / "sync"
+        self.usage_dir = storage / "usage"
+        self._usage_lock = threading.Lock()
+        self.diarization_dir = storage / "diarization"
+
+    def record_api_usage(self, project_id: str, step: str, model: str, *, asset_id: str | None = None, input_tokens: int = 0, output_tokens: int = 0, minutes: float = 0.0) -> None:
+        input_rate = float(os.getenv("OPENAI_INPUT_USD_PER_MILLION", "0.75"))
+        output_rate = float(os.getenv("OPENAI_OUTPUT_USD_PER_MILLION", "4.5"))
+        transcription_rate = float(os.getenv("OPENAI_TRANSCRIPTION_USD_PER_MINUTE", "0.006"))
+        cost = minutes * transcription_rate if step == "2A" and model != "faster-whisper" else (input_tokens * input_rate + output_tokens * output_rate) / 1_000_000
+        item = {"step": step, "model": model, "asset_id": asset_id, "input_tokens": input_tokens, "output_tokens": output_tokens, "minutes": round(minutes, 3), "estimated_usd": round(cost, 8)}
+        path = self.usage_dir / f"{project_id}.json"
+        self.usage_dir.mkdir(parents=True, exist_ok=True)
+        with self._usage_lock:
+            entries = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+            entries.append(item)
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8")
+            temporary.replace(path)
+
+    def usage_summary(self, project_id: str) -> dict[str, Any]:
+        path = self.usage_dir / f"{project_id}.json"
+        rows = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+        by_step = {step: {"input_tokens": 0, "output_tokens": 0, "minutes": 0.0, "estimated_usd": 0.0} for step in ("2A", "2B", "3")}
+        by_asset: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            total = by_step.get(row["step"])
+            if total is None: continue
+            for key in total: total[key] += row.get(key, 0)
+            asset_key = row.get("asset_id") or "project-level"
+            asset_total = by_asset.setdefault(asset_key, {"input_tokens": 0, "output_tokens": 0, "minutes": 0.0, "estimated_usd": 0.0})
+            for key in asset_total: asset_total[key] += row.get(key, 0)
+        return {"steps": by_step, "by_asset": by_asset, "estimated_total_usd": round(sum(row["estimated_usd"] for row in rows), 6), "calls": len(rows)}
+
+    def get_sync(self, project_id: str) -> dict[str, Any] | None:
+        path = self.sync_dir / f"{project_id}.json"
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+    def save_sync(self, project_id: str, result: dict[str, Any]) -> None:
+        self.sync_dir.mkdir(parents=True, exist_ok=True)
+        path = self.sync_dir / f"{project_id}.json"
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(path)
 
     def import_paths(self, project_id: str, paths: list[str]) -> dict[str, Any]:
         if not self.db.get_project(project_id): raise ValueError("Project not found.")
@@ -73,18 +119,20 @@ class MediaService:
 
     @staticmethod
     def transcription_configuration() -> dict[str, Any]:
-        provider = OpenAITranscriptionProvider()
-        return {"provider": provider.name, "model": provider.model, "configured": provider.configured, "word_timestamps": provider.model == "whisper-1", "speaker_labels": provider.model == "gpt-4o-transcribe-diarize", "configuration_help": None if provider.configured else "Set OPENAI_API_KEY in the environment, then restart the desktop app."}
+        provider = transcription_provider()
+        word_timestamps = provider.name == "faster-whisper" or provider.model == "whisper-1"
+        deprecated = provider.name == "openai" and provider.model in {"whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe", "gpt-4o-transcribe-diarize"}
+        return {"provider": provider.name, "model": provider.model, "configured": provider.configured, "word_timestamps": word_timestamps, "speaker_labels": provider.name == "openai" and provider.model == "gpt-4o-transcribe-diarize", "deprecated": deprecated, "warning": "Scheduled to shut down February 26, 2027; switch to faster-whisper for word timestamps." if deprecated else None, "configuration_help": None if provider.configured else "Set OPENAI_API_KEY in Windows environment variables or the project .env file, then restart the desktop app."}
 
     @staticmethod
     def visual_configuration() -> dict[str, Any]:
         provider = OpenAIVisualProvider()
-        return {"provider": provider.name, "model": provider.model, "configured": provider.configured, "sample_every": _bounded_setting("VISUAL_FRAME_SAMPLE_EVERY", 1, 1000), "max_frames": _bounded_setting("VISUAL_MAX_FRAMES", 80, 500), "configuration_help": None if provider.configured else "Set OPENAI_API_KEY in the environment, then restart the desktop app."}
+        return {"provider": provider.name, "model": provider.model, "configured": provider.configured, "detail": provider.detail, "sample_every": _bounded_setting("VISUAL_FRAME_SAMPLE_EVERY", 1, 1000), "max_frames": _bounded_setting("VISUAL_MAX_FRAMES", 80, 500), "configuration_help": None if provider.configured else "Set OPENAI_API_KEY in Windows environment variables or the project .env file, then restart the desktop app."}
 
     @staticmethod
     def editing_plan_configuration() -> dict[str, Any]:
         provider = OpenAIEditingPlanProvider()
-        return {"provider": provider.name, "model": provider.model, "configured": provider.configured, "configuration_help": None if provider.configured else "Set OPENAI_API_KEY in the environment, then restart the desktop app."}
+        return {"provider": provider.name, "model": provider.model, "configured": provider.configured, "configuration_help": None if provider.configured else "Set OPENAI_API_KEY in Windows environment variables or the project .env file, then restart the desktop app."}
 
     def create_editing_request(self, project_id: str, natural_language: str, asset_ids: list[str] | None = None) -> dict[str, Any]:
         if not self.db.get_project(project_id):
@@ -152,13 +200,19 @@ class MediaService:
             self._schedule(job["id"])
         return {"analysis": self.db.get_visual_analysis(project_id, asset_id), "job": self.db.get_job(job["id"]), "already_completed": False}
 
-    def start_transcription(self, project_id: str, asset_id: str) -> dict[str, Any]:
+    def start_transcription(self, project_id: str, asset_id: str, mode: str = "multi_track") -> dict[str, Any]:
         if not self.db.get_project(project_id) or not self.db.project_has_asset(project_id, asset_id):
             raise ValueError("Media asset was not found in this project.")
         asset = self.db.get_asset(asset_id)
         if not asset or not (asset["metadata"] or {}).get("has_audio"):
             raise ValueError("This media asset does not contain an audio stream to transcribe.")
-        provider = OpenAITranscriptionProvider()
+        if mode not in {"multi_track", "single_track"}:
+            raise ValueError("Diarization mode must be multi_track or single_track.")
+        self.diarization_dir.mkdir(parents=True, exist_ok=True)
+        (self.diarization_dir / f"{project_id}-{asset_id}.json").write_text(json.dumps({"mode": mode}), encoding="utf-8")
+        provider = transcription_provider()
+        if mode == "single_track" and provider.name != "faster-whisper":
+            raise ValueError("Single-track offline diarization requires OPENAI_TRANSCRIPTION_PROVIDER=faster-whisper.")
         existing = self.db.get_transcript(project_id, asset_id)
         job, created = self.db.create_or_get_job(project_id, asset_id, "transcription")
         if existing and existing["status"] == "completed":
@@ -226,7 +280,7 @@ class MediaService:
         except Exception as e:
             if 'job' in locals() and job and job.get("kind") == "transcription":
                 transcript = self.db.get_transcript(job["project_id"], job["asset_id"])
-                provider = OpenAITranscriptionProvider()
+                provider = transcription_provider()
                 self.db.save_transcript(job["project_id"], job["asset_id"], provider=transcript["provider"] if transcript else provider.name, model=transcript["model"] if transcript else provider.model, status="failed", text=transcript["text"] if transcript else "", segments=transcript["segments"] if transcript else [], words=transcript["words"] if transcript else [], speakers=transcript["speakers"] if transcript else [], language=transcript["language"] if transcript else None, audio_analysis=transcript["audio_analysis"] if transcript else {}, error=str(e))
             elif 'job' in locals() and job and job.get("kind") == "visual_analysis":
                 analysis = self.db.get_visual_analysis(job["project_id"], job["asset_id"])
@@ -248,11 +302,11 @@ class MediaService:
         asset = self.db.get_asset(asset_id)
         if not asset:
             raise RuntimeError("Transcription media asset no longer exists.")
-        provider = OpenAITranscriptionProvider()
+        provider = transcription_provider()
         self.db.set_transcript_state(project_id, asset_id, provider.name, provider.model, "processing")
         self.db.update_job(job_id, status="running", progress=0, progress_known=False, stage="Checking transcription configuration", increment_attempt=True)
         if not provider.configured:
-            raise RuntimeError("OpenAI transcription is not configured. Set OPENAI_API_KEY in the environment and restart the desktop app.")
+            raise RuntimeError("OpenAI transcription is not configured. Set OPENAI_API_KEY in Windows environment variables or the project .env file, then restart the desktop app.")
         source = Path(asset["original_path"])
         if not source.is_file():
             raise RuntimeError("Original media file is missing or unavailable.")
@@ -269,7 +323,45 @@ class MediaService:
         start_offset = metadata.get("audio_start_seconds")
         if start_offset is None:
             start_offset = metadata.get("timeline_start_seconds") or 0.0
-        result = transcribe_audio_file(audio_path, self.analysis_dir / asset_id / "transcription-chunks", provider, source_offset=float(start_offset), stage=update_stage)
+        sync = self.get_sync(project_id) or {}
+        asset_sync = next((item for item in sync.get("clips", []) if item.get("asset_id") == asset_id), None)
+        master_shift = float(asset_sync.get("offset_seconds") or 0.0) if asset_sync and not asset_sync.get("manual_review_required") else 0.0
+        language = os.getenv("TRANSCRIPTION_LANGUAGE", "").strip() or None
+        result = transcribe_audio_file(audio_path, self.analysis_dir / asset_id / "transcription-chunks", provider, source_offset=float(start_offset) + master_shift, language=language, stage=update_stage)
+        mode_path = self.diarization_dir / f"{project_id}-{asset_id}.json"
+        mode = json.loads(mode_path.read_text(encoding="utf-8")).get("mode", "multi_track") if mode_path.is_file() else "multi_track"
+        if mode == "single_track":
+            if provider.name == "faster-whisper":
+                for word in result["words"]:
+                    word["start_seconds"] -= float(start_offset) + master_shift
+                    word["end_seconds"] -= float(start_offset) + master_shift
+                diarize_pyannote(result["words"], audio_path)
+                for word in result["words"]:
+                    word["start_seconds"] += float(start_offset) + master_shift
+                    word["end_seconds"] += float(start_offset) + master_shift
+        else:
+            tracks = []
+            for candidate in self.db.list_media(project_id):
+                if candidate["media_kind"] == "audio":
+                    path = Path(candidate["original_path"])
+                    if not path.is_file():
+                        continue
+                    offset = next((float(row.get("offset_seconds") or 0) for row in sync.get("clips", []) if row.get("asset_id") == candidate["id"] and not row.get("manual_review_required")), 0.0)
+                    tracks.append({"path": str(path), "offset_seconds": offset, "speaker_id": f"SPEAKER_{len(tracks):02d}"})
+            if not tracks:
+                tracks.append({"path": str(source), "offset_seconds": master_shift, "speaker_id": "SPEAKER_00"})
+            diarize_multitrack(result["words"], tracks)
+        # Project word labels to transcript segments by overlap majority.
+        for segment in result["segments"]:
+            counts: dict[str, float] = {}
+            for word in result["words"]:
+                overlap = max(0.0, min(segment["end_seconds"], word["end_seconds"]) - max(segment["start_seconds"], word["start_seconds"]))
+                if overlap and word.get("speaker_id"):
+                    counts[word["speaker_id"]] = counts.get(word["speaker_id"], 0.0) + overlap
+            segment["speaker_id"] = max(counts, key=counts.get) if counts else None
+        result["diarization_mode"] = mode
+        result["timeline_clock"] = "project_master"
+        self.record_api_usage(project_id, "2A", provider.name if provider.name == "faster-whisper" else provider.model, asset_id=asset_id, minutes=float(result.get("duration_seconds") or 0) / 60.0)
         speakers = sorted({str(value) for item in result["segments"] + result["words"] if (value := item.get("speaker_id")) is not None})
         self.db.save_transcript(project_id, asset_id, provider=result["provider"], model=result["model"], status="completed", text=result["text"], segments=result["segments"], words=result["words"], speakers=speakers, language=result["language"], audio_analysis=result["audio_analysis"])
         self.db.update_job(job_id, status="succeeded", progress=100, progress_known=True, stage="Transcript complete", error="", completed_stage="Transcription")
@@ -279,7 +371,7 @@ class MediaService:
         provider = OpenAIVisualProvider()
         self.db.update_job(job_id, status="running", progress=0, progress_known=False, stage="Checking visual analysis configuration", increment_attempt=True)
         if not provider.configured:
-            raise RuntimeError("Visual analysis is not configured. Set OPENAI_API_KEY in the environment and restart the desktop app.")
+            raise RuntimeError("Visual analysis is not configured. Set OPENAI_API_KEY in Windows environment variables or the project .env file, then restart the desktop app.")
         asset = self.db.get_asset(asset_id)
         results = self.db.get_analysis_results(asset_id)
         scene_result = results.get("scene_detection", {}).get("result")
@@ -301,6 +393,7 @@ class MediaService:
             asset=asset, scene_detection=scene_result, keyframes=keyframe_result.get("paths", []), provider=provider,
             sample_every=config["sample_every"], max_frames=config["max_frames"], transcript=transcript, progress=progress,
             cached_scenes=cached_scenes,
+            on_api_call=lambda: self.record_api_usage(project_id, "2B", provider.model, asset_id=asset_id, input_tokens=getattr(provider, "last_usage", {}).get("input_tokens", 0), output_tokens=getattr(provider, "last_usage", {}).get("output_tokens", 0)),
         )
         self.db.save_visual_analysis(project_id, asset_id, provider=provider.name, model=provider.model, status="completed", scenes=scenes)
         self.db.update_job(job_id, status="succeeded", progress=100, progress_known=True, stage="Visual analysis complete", error="", completed_stage="Visual analysis")
@@ -317,12 +410,15 @@ class MediaService:
         self.db.update_job(job_id, status="running", progress=0, progress_known=False, stage="Checking editing AI configuration", increment_attempt=True)
         self.db.save_editing_plan_revision(revision["id"], status="processing")
         if not provider.configured:
-            raise RuntimeError("Editing plan generation is not configured. Set OPENAI_API_KEY in the backend environment and restart the desktop app.")
+            raise RuntimeError("Editing plan generation is not configured. Set OPENAI_API_KEY in Windows environment variables or the project .env file, then restart the desktop app.")
 
         def progress(stage: str, percent: int, known: bool) -> None:
             self.db.update_job(job_id, stage=stage, progress=0, progress_known=False)
 
+        before_usage = dict(provider.total_usage)
         plan, validation = generate_valid_plan(self.db, request["project_id"], request, revision, provider, progress)
+        delta_usage = {key: provider.total_usage[key] - before_usage.get(key, 0) for key in provider.total_usage}
+        self.record_api_usage(request["project_id"], "3", provider.model, input_tokens=delta_usage["input_tokens"], output_tokens=delta_usage["output_tokens"])
         if validation["valid"] and plan is not None:
             self.db.save_editing_plan_revision(revision["id"], status="completed", plan=plan, validation=validation)
             self.db.update_job(job_id, status="succeeded", progress=100, progress_known=True, stage="Plan validated", error="", completed_stage="Plan validation")
@@ -335,7 +431,7 @@ class MediaService:
         job = self.db.retry_job(job_id)
         if not job: return False
         if job["kind"] == "transcription":
-            provider = OpenAITranscriptionProvider()
+            provider = transcription_provider()
             self.db.set_transcript_state(job["project_id"], job["asset_id"], provider.name, provider.model, "queued")
         elif job["kind"] == "visual_analysis":
             provider = OpenAIVisualProvider()

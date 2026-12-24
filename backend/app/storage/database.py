@@ -355,6 +355,21 @@ class Database:
         with self.connect() as db:
             return db.execute("SELECT 1 FROM project_media WHERE project_id=? AND asset_id=?", (project_id, asset_id)).fetchone() is not None
 
+    def remove_project_asset(self, project_id: str, asset_id: str) -> bool:
+        with self.connect() as db:
+            row = db.execute("SELECT 1 FROM project_media WHERE project_id=? AND asset_id=?", (project_id, asset_id)).fetchone()
+            if not row:
+                return False
+            active = db.execute("SELECT 1 FROM processing_jobs WHERE project_id=? AND asset_id=? AND status IN ('queued','processing') LIMIT 1", (project_id, asset_id)).fetchone()
+            if active:
+                raise RuntimeError("This media is still being processed. Wait for the job to finish before removing it.")
+            db.execute("DELETE FROM processing_jobs WHERE project_id=? AND asset_id=?", (project_id, asset_id))
+            db.execute("DELETE FROM transcripts WHERE project_id=? AND asset_id=?", (project_id, asset_id))
+            db.execute("DELETE FROM visual_analyses WHERE project_id=? AND asset_id=?", (project_id, asset_id))
+            db.execute("DELETE FROM project_media WHERE project_id=? AND asset_id=?", (project_id, asset_id))
+            db.execute("UPDATE projects SET updated_at=? WHERE id=?", (utc_now(), project_id))
+        return True
+
     def get_transcript(self, project_id: str, asset_id: str) -> dict[str, Any] | None:
         with self.connect() as db:
             row = db.execute("SELECT * FROM transcripts WHERE project_id=? AND asset_id=?", (project_id, asset_id)).fetchone()
@@ -506,7 +521,7 @@ class Database:
             for dependency in dependencies:
                 dep = db.execute("SELECT status FROM execution_operations WHERE id=? AND job_id=?", (dependency, job_id)).fetchone()
                 if not dep or dep["status"] != "succeeded": return None
-            db.execute("INSERT INTO engine_commands(id,operation,parameters_json,status,message,created_at,updated_at,execution_job_id,execution_operation_id) VALUES(?,?,?,'queued','Waiting for Premiere UXP panel.',?,?,?,?)", (command_id, operation, json.dumps(parameters), now, now, job_id, operation_id))
+            db.execute("INSERT INTO engine_commands(id,operation,parameters_json,status,message,created_at,updated_at,execution_job_id,execution_operation_id) VALUES(?,?,?,'queued','Waiting for Premiere panel.',?,?,?,?)", (command_id, operation, json.dumps(parameters), now, now, job_id, operation_id))
             db.execute("UPDATE execution_operations SET status='queued',command_id=?,attempts=attempts+1,updated_at=? WHERE id=?", (command_id, now, operation_id))
             db.execute("UPDATE execution_jobs SET status='executing',started_at=COALESCE(started_at,?),updated_at=? WHERE id=?", (now, now, job_id))
         return self.get_engine_command(command_id)
@@ -522,13 +537,21 @@ class Database:
 
     def list_execution_jobs(self, project_id: str) -> list[dict[str, Any]]:
         with self.connect() as db:
-            rows = db.execute("SELECT j.id FROM execution_jobs j JOIN editing_plan_revisions r ON r.id=j.revision_id JOIN editing_requests q ON q.id=r.request_id WHERE q.project_id=? ORDER BY j.created_at DESC", (project_id,)).fetchall()
+            cleared = db.execute("SELECT value FROM settings WHERE key=?", (f"execution_history_cleared:{project_id}",)).fetchone()
+            cutoff = cleared["value"] if cleared else ""
+            rows = db.execute("SELECT j.id FROM execution_jobs j JOIN editing_plan_revisions r ON r.id=j.revision_id JOIN editing_requests q ON q.id=r.request_id WHERE q.project_id=? AND (j.created_at>? OR j.status IN ('queued','preparing','waiting_for_engine','executing','paused')) ORDER BY j.created_at DESC", (project_id, cutoff)).fetchall()
         return [job for row in rows if (job := self.get_execution_job(row["id"])) is not None]
+
+    def clear_execution_history(self, project_id: str) -> str:
+        cleared_at = utc_now()
+        with self.connect() as db:
+            db.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (f"execution_history_cleared:{project_id}", cleared_at))
+        return cleared_at
 
     def record_engine_command(self, operation: str, parameters: dict[str, Any], execution_job_id: str | None = None, execution_operation_id: str | None = None) -> dict[str, Any]:
         command_id, now = str(uuid4()), utc_now()
         with self.connect() as db:
-            db.execute("INSERT INTO engine_commands(id,operation,parameters_json,status,message,created_at,updated_at,execution_job_id,execution_operation_id) VALUES(?,?,?,'queued','Waiting for Premiere UXP panel.',?,?,?,?)", (command_id, operation, json.dumps(parameters), now, now, execution_job_id, execution_operation_id))
+            db.execute("INSERT INTO engine_commands(id,operation,parameters_json,status,message,created_at,updated_at,execution_job_id,execution_operation_id) VALUES(?,?,?,'queued','Waiting for Premiere panel.',?,?,?,?)", (command_id, operation, json.dumps(parameters), now, now, execution_job_id, execution_operation_id))
         return self.get_engine_command(command_id)  # type: ignore[return-value]
 
     def claim_engine_command(self) -> dict[str, Any] | None:
@@ -545,7 +568,7 @@ class Database:
             row = db.execute("SELECT id,execution_job_id,execution_operation_id FROM engine_commands WHERE status='queued' ORDER BY created_at LIMIT 1").fetchone()
             if not row: return None
             now = utc_now()
-            db.execute("UPDATE engine_commands SET status='running',message='Claimed by Premiere UXP panel.',claimed_at=?,updated_at=? WHERE id=? AND status='queued'", (now, now, row["id"]))
+            db.execute("UPDATE engine_commands SET status='running',message='Claimed by Premiere panel.',claimed_at=?,updated_at=? WHERE id=? AND status='queued'", (now, now, row["id"]))
             if row["execution_operation_id"]:
                 db.execute("UPDATE execution_operations SET status='running',updated_at=? WHERE id=? AND status='queued'", (now, row["execution_operation_id"]))
         return self.get_engine_command(row["id"])
@@ -685,6 +708,22 @@ class Database:
             db.execute("UPDATE processing_jobs SET status='queued',progress=0,progress_known=0,stage='Queued',error=NULL,updated_at=? WHERE id=?", (utc_now(), job_id))
             row = db.execute("SELECT * FROM processing_jobs WHERE id=?", (job_id,)).fetchone()
         return dict(row)
+
+    def delete_terminal_job(self, project_id: str, job_id: str) -> bool:
+        """Remove a finished processing request without deleting its media asset."""
+        with self.connect() as db:
+            row = db.execute("SELECT asset_id,kind,status FROM processing_jobs WHERE id=? AND project_id=?", (job_id, project_id)).fetchone()
+            terminal = {"failed", "partial", "succeeded", "completed", "cancelled"}
+            if not row or row["status"] not in terminal:
+                return False
+            if row["status"] in {"failed", "partial"} and row["kind"] == "visual_analysis":
+                db.execute("UPDATE visual_analyses SET status='not_started',error=NULL,updated_at=? WHERE project_id=? AND asset_id=?", (utc_now(), project_id, row["asset_id"]))
+            elif row["status"] in {"failed", "partial"} and row["kind"] == "transcription":
+                db.execute("UPDATE transcripts SET status='not_started',error=NULL,updated_at=? WHERE project_id=? AND asset_id=?", (utc_now(), project_id, row["asset_id"]))
+            elif row["status"] in {"failed", "partial"} and row["kind"] == "media_analysis":
+                db.execute("UPDATE media_assets SET analysis_status='not_started',processing_error=NULL,updated_at=? WHERE id=?", (utc_now(), row["asset_id"]))
+            deleted = db.execute("DELETE FROM processing_jobs WHERE id=? AND project_id=? AND status IN ('failed','partial','succeeded','completed','cancelled')", (job_id, project_id))
+            return deleted.rowcount == 1
 
     def recover_interrupted_jobs(self) -> list[str]:
         with self.connect() as db:

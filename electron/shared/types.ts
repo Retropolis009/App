@@ -12,6 +12,10 @@ export type EditingEngineStatus = {
   instance_id?: string;
   project_guid?: string;
   project_name?: string;
+  active_sequence_id?: string;
+  active_sequence_name?: string;
+  sequences?: Array<{ id: string; name: string; videoTracks?: number; audioTracks?: number }>;
+  authorized_media_paths?: string[];
   capabilities?: string[];
   message: string;
 };

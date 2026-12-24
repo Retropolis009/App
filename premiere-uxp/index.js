@@ -254,8 +254,10 @@ const handlers = {
     if (![sourceIn, sourceOut, timelineStart].every(Number.isFinite) || sourceIn < 0 || sourceOut <= sourceIn || timelineStart < 0) throw new Error("Clip timing parameters are invalid.");
     const segmentKey = `aivideo.segment.${String(project.guid)}.${parameters.sequence_id}.${parameters.segment_id}`;
     const prior = localStorage.getItem(segmentKey);
-    if (prior === "complete") throw new Error("This segment was already placed; duplicate insertion was prevented.");
-    if (prior === "running") throw new Error("This segment may have been inserted before interruption; its state is uncertain and it will not be repeated.");
+    const forceRePlace = parameters.force_replace === true || parameters.force_re_place === true;
+    if (!forceRePlace && prior === "complete") throw new Error("This segment was already placed; duplicate insertion was prevented.");
+    if (!forceRePlace && prior === "running") throw new Error("This segment may have been inserted before interruption; its state is uncertain and it will not be repeated.");
+    if (forceRePlace) localStorage.removeItem(segmentKey);
     localStorage.setItem(segmentKey, "running");
     const editor = premiere.SequenceEditor.getEditor(sequence);
     let committed = false;

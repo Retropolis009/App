@@ -8,6 +8,10 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from app.config import load_local_env
+
+load_local_env()
+
 from app.media.analysis import extract_frame
 
 
@@ -51,7 +55,7 @@ class OpenAIQualityReviewProvider:
         content: list[dict[str, Any]] = [{"type": "input_text", "text": "Review this export conservatively against the plan and evidence. Findings are subjective recommendations, never technical verification. Do not infer unseen frames or claim the full edit is represented by four samples. Return specific suggestions with evidence and timestamps where visible."}, {"type": "input_text", "text": json.dumps(evidence, ensure_ascii=False)[:50000]}]
         for timestamp, data in samples:
             content.append({"type": "input_text", "text": f"Selected export frame at {timestamp:.2f} seconds."})
-            content.append({"type": "input_image", "detail": "high", "image_url": "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")})
+            content.append({"type": "input_image", "detail": os.getenv("OPENAI_VISION_DETAIL", "low"), "image_url": "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")})
         nullable_number = {"anyOf":[{"type":"number"},{"type":"null"}]}
         nullable_string = {"anyOf":[{"type":"string"},{"type":"null"}]}
         schema = {"type":"object","additionalProperties":False,"properties":{"summary":{"type":"string"},"recommendations":{"type":"array","items":{"type":"object","additionalProperties":False,"properties":{"severity":{"type":"string","enum":["major","minor","informational"]},"category":{"type":"string"},"recommendation":{"type":"string"},"evidence":{"type":"string"},"timestamp_seconds":nullable_number,"segment_id":nullable_string},"required":["severity","category","recommendation","evidence","timestamp_seconds","segment_id"]}}},"required":["summary","recommendations"]}

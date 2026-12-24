@@ -1,47 +1,70 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { BackendStatus, EditingEngineStatus } from "../electron/shared/types";
-
-type Project = { id: string; name: string; is_active: boolean };
-type Asset = { id: string; filename: string; original_path: string; file_size: number; media_kind: string; metadata: Record<string, unknown> | null; thumbnail_status: string; analysis_status: string; processing_error: string | null; thumbnail_error: string | null; analysis_results: Record<string, {status:string; result: Record<string, unknown>|null; error:string|null}> };
-type Job = { id:string; asset_id:string; filename:string; kind:string; status:string; progress:number; progress_known:boolean; stage:string; error:string|null; attempts:number; completed_stages:string[] };
-type ToolState = {available:boolean; path:string|null; version:string|null; error:string|null};
-type TranscriptionConfig = {provider:string;model:string;configured:boolean;word_timestamps:boolean;configuration_help:string|null};
-type Transcript = {id:string;status:string;provider:string;model:string;language:string|null;text:string;segments:{text:string;start_seconds:number;end_seconds:number;speaker_id:string|null}[];words:{text:string;start_seconds:number;end_seconds:number;speaker_id:string|null}[];speakers:string[];error:string|null;audio_analysis:{silence_intervals:{start_seconds:number;end_seconds:number;duration_seconds:number;previous_word_index:number|null;next_word_index:number|null}[];speech_candidates:{start_seconds:number;end_seconds:number;duration_seconds:number;word_indexes:number[]}[]}};
-type VisualConfig = {provider:string;model:string;configured:boolean;sample_every:number;max_frames:number;configuration_help:string|null};
-type VisualScene = {scene_index:number;start_seconds:number;end_seconds:number;frame_timestamp_seconds:number;description:string;subjects:string[];objects:string[];actions:string[];framing:string;visual_events:string[];on_screen_text:string[];editing_moments:string[];confidence:number|null;spoken_text:string;speech_present:boolean|null};
-type VisualAnalysis = {status:string;provider:string;model:string;scenes:VisualScene[];error:string|null};
-type VisualSearchResult = {asset_id:string;filename:string;scene:VisualScene};
-type EditingPlanConfig = {provider:string;model:string;configured:boolean;configuration_help:string|null};
-type PlanOverlay = {text:string;purpose:string;timeline_start_seconds:number;timeline_end_seconds:number};
-type EditingSegment = {segment_id:string;source_asset_id:string;source_in_seconds:number;source_out_seconds:number;timeline_start_seconds:number;timeline_end_seconds:number;purpose:string;operation_class:"required"|"recommended"|"optional";transcript_refs:string[];transcript_evidence?:{ref_id:string;text:string;speaker_id:string|null;start_seconds:number;end_seconds:number}[];visual_scene_refs:string[];visual_evidence?:{ref_id:string;filename:string;description:string;start_seconds:number;end_seconds:number;frame_timestamp_seconds:number;b_roll:boolean}[];b_roll_placements:{visual_scene_ref:string;source_in_seconds:number;source_out_seconds:number;timeline_start_seconds:number;timeline_end_seconds:number;purpose:string}[];audio_instructions:string;captions_enabled:boolean;titles_overlays:PlanOverlay[];transition_from_previous:string|null};
-type EditingPlan = {schema_version:string;project_id:string;plan_title:string;interpretation:{target_duration_seconds:number;aspect_ratio:string;style:string;pacing:string;audience:string;purpose:string;required_topics:string[];exclusions:string[];caption_requirements:string;branding_requirements:string;music_preference:string;intro_requirements:string;outro_requirements:string};source_asset_ids:string[];segments:EditingSegment[];decisions:{operation:string;operation_class:"required"|"recommended"|"optional";rationale:string}[];global_audio_instructions:string;caption_instructions:string;intro_instructions:string;outro_instructions:string;export_settings:{container:string;video_codec:string;audio_codec:string;resolution_width:number;resolution_height:number;frame_rate:number;aspect_ratio:string}};
-type PlanRevision = {id:string;revision:number;revision_instruction:string;status:string;plan:EditingPlan|null;validation:{valid:boolean;errors:string[];requested_duration_seconds:number|null;duration_tolerance_seconds:number}|null;approval_status:string;error:string|null;job_id:string|null};
-type ExecutionJob = {id:string;revision:number;status:string;progress:number;error:string|null;final_approval_status:string;operations:{id:string;kind:string;status:string;supported:boolean;error:string|null;result:Record<string,unknown>|null}[];readiness?:{ready:boolean;reason:string}};
-type QualityIssue = {name:string;category:string;status:string;severity:string;message:string;timestamp_seconds:number|null;reference:string|null};
-type QualityReport = {id:string;execution_job_id:string;revision_id:string;output_path:string;status:string;verified:boolean;sha256:string|null;metadata:Record<string,unknown>|null;report:{summary:string;counts:Record<string,number>;issues:QualityIssue[];checks:QualityIssue[]}|null;error:string|null;approval_status:string;delivery_status:string;verified_at:string|null;delivered_at:string|null;reviews:{id:string;model:string;recommendations:{summary:string;recommendations:{severity:string;category:string;recommendation:string;evidence:string;timestamp_seconds:number|null;segment_id:string|null}[]}}[]};
-type PremiereProjectLink = {project_id:string;premiere_project_guid:string;premiere_project_name:string;updated_at:string}|null;
-type EditingRequest = {id:string;project_id:string;natural_language:string;source_asset_ids:string[];status:string;revisions:PlanRevision[]};
+import { EditingPromptBuilder } from "./components/EditingPromptBuilder";
+import { PlanReviewPanel } from "./components/PlanReviewPanel";
+import { SceneDescriptions } from "./components/SceneDescriptions";
+import { SyncPanel } from "./components/SyncPanel";
+import { UsageSummary } from "./components/UsageSummary";
+import { ErrorNotice } from "./components/ErrorNotice";
+import type {
+  Asset,
+  EditingPlanConfig,
+  EditingRequest,
+  ExecutionJob,
+  Job,
+  PinnedSceneNote,
+  PinnedTranscriptNote,
+  PlanRevision,
+  PremiereProjectLink,
+  Project,
+  ProjectSync,
+  QualityIssue,
+  QualityReport,
+  ToolState,
+  Transcript,
+  TranscriptionConfig,
+  VisualAnalysis,
+  VisualConfig,
+  VisualSearchResult,
+} from "./types";
+import { actionableError, fmt, formatBytes, timecode } from "./types";
 
 export function App() {
   const [backend, setBackend] = useState<BackendStatus>({ state: "starting" });
-  const [engine, setEngine] = useState<EditingEngineStatus>({ engine:"premiere_uxp", connected:false, message:"Checking Premiere integration…" });
+  const [engine, setEngine] = useState<EditingEngineStatus>({
+    engine: "premiere_cep",
+    connected: false,
+    message: "Checking Premiere integration…",
+  });
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState("");
+  const projectIdRef = useRef("");
+  projectIdRef.current = projectId;
   const [assets, setAssets] = useState<Asset[]>([]);
   const [jobs, setJobs] = useState<Job[]>([]);
-  const [thumbs, setThumbs] = useState<Record<string,string>>({});
+  const [thumbs, setThumbs] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
-  const [tools, setTools] = useState<{ffmpeg:ToolState;ffprobe:ToolState}|null>(null);
-  const [transcriptionConfig, setTranscriptionConfig] = useState<TranscriptionConfig|null>(null);
+  const [step4Error, setStep4Error] = useState("");
+  const [targetSequenceId, setTargetSequenceId] = useState("");
+  const [forceRePlace, setForceRePlace] = useState(false);
+  const [executionBusy, setExecutionBusy] = useState(false);
+  const [executionSummary, setExecutionSummary] = useState("");
+  const [clearingExecutionHistory, setClearingExecutionHistory] = useState(false);
+  const [executionHistoryFeedback, setExecutionHistoryFeedback] = useState("");
+  const [planGenerationBusy, setPlanGenerationBusy] = useState(false);
+  const [planGenerationFeedback, setPlanGenerationFeedback] = useState("");
+  const [tools, setTools] = useState<{ ffmpeg: ToolState; ffprobe: ToolState } | null>(null);
+  const [transcriptionConfig, setTranscriptionConfig] = useState<TranscriptionConfig | null>(null);
+  const [diarizationMode, setDiarizationMode] = useState<"multi_track" | "single_track">("multi_track");
   const [selectedAssetId, setSelectedAssetId] = useState("");
-  const [transcript, setTranscript] = useState<Transcript|null>(null);
+  const [transcript, setTranscript] = useState<Transcript | null>(null);
   const [transcriptSearch, setTranscriptSearch] = useState("");
-  const [visualConfig, setVisualConfig] = useState<VisualConfig|null>(null);
-  const [visualAnalysis, setVisualAnalysis] = useState<VisualAnalysis|null>(null);
+  const [visualConfig, setVisualConfig] = useState<VisualConfig | null>(null);
+  const [visualAnalysis, setVisualAnalysis] = useState<VisualAnalysis | null>(null);
   const [visualSearch, setVisualSearch] = useState("");
   const [visualSearchResults, setVisualSearchResults] = useState<VisualSearchResult[]>([]);
-  const [visualFrames, setVisualFrames] = useState<Record<string,string>>({});
-  const [editingPlanConfig, setEditingPlanConfig] = useState<EditingPlanConfig|null>(null);
+  const [visualFrames, setVisualFrames] = useState<Record<string, string>>({});
+  const [editingPlanConfig, setEditingPlanConfig] = useState<EditingPlanConfig | null>(null);
   const [editingRequests, setEditingRequests] = useState<EditingRequest[]>([]);
   const [selectedEditingRequestId, setSelectedEditingRequestId] = useState("");
   const [viewRevisionId, setViewRevisionId] = useState("");
@@ -51,162 +74,1161 @@ export function App() {
   const [compareRevisionId, setCompareRevisionId] = useState("");
   const [executionJobs, setExecutionJobs] = useState<ExecutionJob[]>([]);
   const [qualityReports, setQualityReports] = useState<QualityReport[]>([]);
-  const [qualityRevisionText, setQualityRevisionText] = useState<Record<string,string>>({});
-  const [qualityIssueSelection, setQualityIssueSelection] = useState<Record<string,string[]>>({});
+  const [qualityRevisionText, setQualityRevisionText] = useState<Record<string, string>>({});
+  const [qualityIssueSelection, setQualityIssueSelection] = useState<Record<string, string[]>>({});
   const [premiereProjectLink, setPremiereProjectLink] = useState<PremiereProjectLink>(null);
+  const [projectSync, setProjectSync] = useState<ProjectSync | null>(null);
+  const [activeStep, setActiveStep] = useState<1 | 2 | 3 | 4 | 5>(1);
+  const [step3Tab, setStep3Tab] = useState<"transcript" | "prompt">("transcript");
+  const [autoAdvance, setAutoAdvance] = useState(() => localStorage.getItem("thepod-auto-advance") !== "false");
+  const [stepSuccess, setStepSuccess] = useState(false);
+  const [nextBuffered, setNextBuffered] = useState(false);
+  const nextBufferTimer = useRef<number | null>(null);
+  const previousMediaStatuses = useRef<Record<string, string>>({});
+  const previousExecutionStatuses = useRef<Record<string, string>>({});
+  const offlineRoughCutJobs = useRef(new Set<string>());
+  const advanceTimer = useRef<number | null>(null);
 
-  const loadLibrary = useCallback(async () => {
-    const [p, b, e] = await Promise.all([
-      window.electronApi.mediaRequest<Project[]>("/media/projects"),
-      window.electronApi.getBackendStatus(), window.electronApi.getEditingEngineStatus(),
-    ]);
-    setProjects(p); setBackend(b); setEngine(e);
-    const toolState = await window.electronApi.mediaRequest<{ffmpeg:ToolState;ffprobe:ToolState}>("/media/tools"); setTools(toolState);
-    const transcriptionState = await window.electronApi.mediaRequest<TranscriptionConfig>("/media/transcription/config"); setTranscriptionConfig(transcriptionState);
-    const visionState = await window.electronApi.mediaRequest<VisualConfig>("/media/visual/config"); setVisualConfig(visionState);
-    const editingState = await window.electronApi.mediaRequest<EditingPlanConfig>("/media/editing-plan/config"); setEditingPlanConfig(editingState);
-    const active = p.find(item => item.is_active)?.id ?? p[0]?.id;
-    if (active) { try { const [execution,quality,link]=await Promise.all([window.electronApi.mediaRequest<ExecutionJob[]>(`/editing-engine/projects/${active}/jobs`),window.electronApi.mediaRequest<QualityReport[]>(`/quality/projects/${active}/reports`),window.electronApi.mediaRequest<PremiereProjectLink>(`/editing-engine/projects/${active}/premiere-link`)]);setExecutionJobs(execution);setQualityReports(quality);setPremiereProjectLink(link); } catch { setExecutionJobs([]);setQualityReports([]);setPremiereProjectLink(null); } }
-    if (!projectId && active) setProjectId(active);
-    const id = projectId || active;
-    if (id) {
-      const [a,j] = await Promise.all([
-        window.electronApi.mediaRequest<Asset[]>(`/media/projects/${id}/assets`),
-        window.electronApi.mediaRequest<Job[]>(`/media/projects/${id}/jobs`),
-      ]);
-      setAssets(a); setJobs(j);
-      const planRequests = await window.electronApi.mediaRequest<EditingRequest[]>(`/media/projects/${id}/editing-requests`);
-      setEditingRequests(planRequests);
-      if (!planRequests.some(item=>item.id===selectedEditingRequestId)) setSelectedEditingRequestId(planRequests[0]?.id??"");
-      const currentRequest=planRequests.find(item=>item.id===selectedEditingRequestId)??planRequests[0];
-      if(currentRequest&&!currentRequest.revisions.some(item=>item.id===viewRevisionId))setViewRevisionId(currentRequest.revisions.at(-1)?.id??"");
-      const selection = a.some(item => item.id === selectedAssetId) ? selectedAssetId : a[0]?.id ?? "";
-      if (selection !== selectedAssetId) setSelectedAssetId(selection);
-      setTranscript(selection ? await window.electronApi.mediaRequest<Transcript|null>(`/media/projects/${id}/assets/${selection}/transcript`) : null);
-      setVisualAnalysis(selection ? await window.electronApi.mediaRequest<VisualAnalysis|null>(`/media/projects/${id}/assets/${selection}/visual-analysis`) : null);
-      for (const item of a) if (item.thumbnail_status === "ready" && !thumbs[item.id]) {
-        const data = await window.electronApi.getThumbnail(item.id); if (data) setThumbs(t => ({...t,[item.id]:data}));
-      }
-    }
-  }, [projectId, thumbs, selectedAssetId, selectedEditingRequestId, viewRevisionId]);
+  const advanceWithFlash = useCallback((step: 1 | 2 | 3 | 4 | 5) => {
+    if (!autoAdvance) return;
+    setStepSuccess(true);
+    if (advanceTimer.current !== null) window.clearTimeout(advanceTimer.current);
+    advanceTimer.current = window.setTimeout(() => {
+      setStepSuccess(false);
+      setActiveStep(step);
+      advanceTimer.current = null;
+    }, 600);
+  }, [autoAdvance]);
+
+  useEffect(() => () => {
+    if (advanceTimer.current !== null) window.clearTimeout(advanceTimer.current);
+    if (nextBufferTimer.current !== null) window.clearTimeout(nextBufferTimer.current);
+  }, []);
+
+  const goToNextStep = () => {
+    if (nextBuffered || activeStep === 5) return;
+    setActiveStep((step) => Math.min(5, step + 1) as 1 | 2 | 3 | 4 | 5);
+    setNextBuffered(true);
+    nextBufferTimer.current = window.setTimeout(() => {
+      setNextBuffered(false);
+      nextBufferTimer.current = null;
+    }, 650);
+  };
 
   useEffect(() => {
-    if (!visualSearch.trim() || !projectId) { setVisualSearchResults([]); return; }
-    let cancelled=false;
-    const timer=window.setTimeout(()=>{void window.electronApi.mediaRequest<VisualSearchResult[]>(`/media/projects/${projectId}/visual-search?q=${encodeURIComponent(visualSearch)}`).then(value=>{if(!cancelled)setVisualSearchResults(value);}).catch(e=>{if(!cancelled)setError(e instanceof Error?e.message:"Visual search failed.");});},250);
-    return()=>{cancelled=true;window.clearTimeout(timer);};
-  },[visualSearch,projectId]);
+    let completedNewJob = false;
+    for (const job of jobs) {
+      const previous = previousMediaStatuses.current[job.id];
+      if (previous && ["queued", "running", "processing"].includes(previous) && ["completed", "succeeded"].includes(job.status)) completedNewJob = true;
+      previousMediaStatuses.current[job.id] = job.status;
+    }
+    if (completedNewJob && activeStep === 1) advanceWithFlash(2);
+  }, [jobs, activeStep, advanceWithFlash]);
+
+  useEffect(() => {
+    for (const job of executionJobs) {
+      const previous = previousExecutionStatuses.current[job.id];
+      if (previous && ["queued", "preparing", "waiting_for_engine", "executing", "running"].includes(previous) && job.status === "completed") {
+        advanceWithFlash(offlineRoughCutJobs.current.has(job.id) ? 4 : 5);
+        offlineRoughCutJobs.current.delete(job.id);
+      }
+      previousExecutionStatuses.current[job.id] = job.status;
+    }
+  }, [executionJobs, advanceWithFlash]);
+  const [pinnedScenes, setPinnedScenes] = useState<PinnedSceneNote[]>([]);
+  const [pinnedTranscript, setPinnedTranscript] = useState<PinnedTranscriptNote[]>([]);
+
+  const loadLibrary = useCallback(async () => {
+    const b = await window.electronApi.getBackendStatus();
+    const e = await window.electronApi.getEditingEngineStatus();
+    setBackend(b);
+    setEngine(e);
+    const availableTargetId = e.active_sequence_id ?? e.sequences?.[0]?.id;
+    if (availableTargetId && (!targetSequenceId || !e.sequences?.some((item) => item.id === targetSequenceId))) setTargetSequenceId(availableTargetId);
+    if (b.state !== "connected") return;
+
+    const p = await window.electronApi.mediaRequest<Project[]>("/media/projects");
+    setProjects(p);
+    setError("");
+
+    const [toolState, transcriptionState, visionState, editingState] = await Promise.all([
+      window.electronApi.mediaRequest<{ ffmpeg: ToolState; ffprobe: ToolState }>("/media/tools"),
+      window.electronApi.mediaRequest<TranscriptionConfig>("/media/transcription/config"),
+      window.electronApi.mediaRequest<VisualConfig>("/media/visual/config"),
+      window.electronApi.mediaRequest<EditingPlanConfig>("/media/editing-plan/config"),
+    ]);
+    setTools(toolState);
+    setTranscriptionConfig(transcriptionState);
+    setVisualConfig(visionState);
+    setEditingPlanConfig(editingState);
+
+    const active = p.find((item) => item.is_active)?.id ?? p[0]?.id;
+    if (!projectId && active) setProjectId(active);
+    const id = projectId || active;
+    if (!id) return;
+
+    try {
+      const [execution, quality, link] = await Promise.all([
+        window.electronApi.mediaRequest<ExecutionJob[]>(`/editing-engine/projects/${id}/jobs`),
+        window.electronApi.mediaRequest<QualityReport[]>(`/quality/projects/${id}/reports`),
+        window.electronApi.mediaRequest<PremiereProjectLink>(`/editing-engine/projects/${id}/premiere-link`),
+      ]);
+      setExecutionJobs(execution);
+      setQualityReports(quality);
+      setPremiereProjectLink(link);
+    } catch {
+      setExecutionJobs([]);
+      setQualityReports([]);
+      setPremiereProjectLink(null);
+    }
+
+    const [a, j, planRequests, syncState] = await Promise.all([
+      window.electronApi.mediaRequest<Asset[]>(`/media/projects/${id}/assets`),
+      window.electronApi.mediaRequest<Job[]>(`/media/projects/${id}/jobs`),
+      window.electronApi.mediaRequest<EditingRequest[]>(`/media/projects/${id}/editing-requests`),
+      window.electronApi.mediaRequest<ProjectSync | null>(`/media/projects/${id}/sync`),
+    ]);
+    if (projectIdRef.current && projectIdRef.current !== id) return;
+    setAssets(a);
+    setJobs(j);
+    setEditingRequests(planRequests);
+    setProjectSync(syncState);
+
+    if (!planRequests.some((item) => item.id === selectedEditingRequestId)) {
+      setSelectedEditingRequestId(planRequests[0]?.id ?? "");
+    }
+    const currentRequest = planRequests.find((item) => item.id === selectedEditingRequestId) ?? planRequests[0];
+    const latestRevision = currentRequest?.revisions.at(-1);
+    if (latestRevision?.status === "failed" && latestRevision.error) {
+      setPlanGenerationFeedback(actionableError(new Error(latestRevision.error), "Generate editing plan"));
+    } else if (latestRevision?.status === "completed" && latestRevision.plan) {
+      setPlanGenerationFeedback("Plan generated. Review and validate it in Step 4.");
+    }
+    if (currentRequest && !currentRequest.revisions.some((item) => item.id === viewRevisionId)) {
+      setViewRevisionId(currentRequest.revisions.at(-1)?.id ?? "");
+    }
+
+    const selection = a.some((item) => item.id === selectedAssetId) ? selectedAssetId : (a[0]?.id ?? "");
+    if (selection !== selectedAssetId) setSelectedAssetId(selection);
+
+    const [nextTranscript, nextVisual] = selection
+      ? await Promise.all([
+          window.electronApi.mediaRequest<Transcript | null>(`/media/projects/${id}/assets/${selection}/transcript`),
+          window.electronApi.mediaRequest<VisualAnalysis | null>(`/media/projects/${id}/assets/${selection}/visual-analysis`),
+        ])
+      : [null, null];
+    setTranscript(nextTranscript);
+    setVisualAnalysis(nextVisual);
+
+    for (const item of a) {
+      if (item.thumbnail_status === "ready" && !thumbs[item.id]) {
+        const data = await window.electronApi.getThumbnail(item.id);
+        if (data) setThumbs((current) => ({ ...current, [item.id]: data }));
+      }
+    }
+  }, [projectId, thumbs, selectedAssetId, selectedEditingRequestId, viewRevisionId, targetSequenceId]);
+
+  const loadLibraryRef = useRef(loadLibrary);
+  loadLibraryRef.current = loadLibrary;
+  const liveStateRef = useRef({ jobs, editingRequests, executionJobs, qualityReports, selectedAssetId, selectedEditingRequestId });
+  liveStateRef.current = { jobs, editingRequests, executionJobs, qualityReports, selectedAssetId, selectedEditingRequestId };
+  const refreshLiveStatus = useCallback(async () => {
+    if (!projectId) return;
+    const [b, e] = await Promise.all([
+      window.electronApi.getBackendStatus(),
+      window.electronApi.getEditingEngineStatus(),
+    ]);
+    setBackend(b);
+    setEngine(e);
+    if (b.state !== "connected") return;
+    const state = liveStateRef.current;
+    const active = (status: string) => ["queued", "processing", "running", "preparing", "waiting_for_engine", "executing", "paused", "verifying"].includes(status);
+    const tasks: Promise<void>[] = [];
+    const activeMediaJobs = state.jobs.filter((job) => active(job.status));
+    if (activeMediaJobs.length) {
+      tasks.push(window.electronApi.mediaRequest<Job[]>(`/media/projects/${projectId}/jobs`).then(async (items) => {
+        setJobs(items);
+        if (state.selectedAssetId && activeMediaJobs.some((job) => job.asset_id === state.selectedAssetId && job.kind === "transcription")) {
+          const transcriptState = await window.electronApi.mediaRequest<Transcript | null>(`/media/projects/${projectId}/assets/${state.selectedAssetId}/transcript`);
+          setTranscript(transcriptState);
+        }
+        if (state.selectedAssetId && activeMediaJobs.some((job) => job.asset_id === state.selectedAssetId && job.kind === "visual_analysis")) {
+          const visualState = await window.electronApi.mediaRequest<VisualAnalysis | null>(`/media/projects/${projectId}/assets/${state.selectedAssetId}/visual-analysis`);
+          setVisualAnalysis(visualState);
+        }
+      }));
+    }
+    if (state.editingRequests.some((request) => active(request.revisions.at(-1)?.status ?? ""))) {
+      tasks.push(window.electronApi.mediaRequest<EditingRequest[]>(`/media/projects/${projectId}/editing-requests`).then((items) => {
+        setEditingRequests(items);
+        const latest = items.find((item) => item.id === state.selectedEditingRequestId)?.revisions.at(-1);
+        if (latest?.status === "completed" && latest.plan) setPlanGenerationFeedback("Plan generated. Review and validate it in Step 4.");
+        else if (latest?.status === "failed" && latest.error) setPlanGenerationFeedback(actionableError(new Error(latest.error), "Generate editing plan"));
+      }));
+    }
+    if (state.executionJobs.some((job) => active(job.status))) {
+      tasks.push(window.electronApi.mediaRequest<ExecutionJob[]>(`/editing-engine/projects/${projectId}/jobs`).then((items) => {
+        setExecutionJobs(items);
+        const latest = items[0];
+        if (latest?.status === "completed") {
+          const placements = latest.operations.filter((operation) => operation.kind === "clip_place" && operation.status === "succeeded");
+          const end = placements.reduce((value, operation) => Math.max(value, Number(operation.result?.timeline_end_seconds ?? 0)), 0);
+          setExecutionSummary(`Placed ${placements.length} clip${placements.length === 1 ? "" : "s"} on ${e.active_sequence_name ?? "the selected sequence"}${end > 0 ? ` · ${timecode(end)}` : ""}.`);
+          setStep4Error("");
+        } else if (latest?.status === "failed" && latest.error) {
+          setStep4Error(actionableError(new Error(latest.error), "Execute approved plan in Premiere"));
+          setExecutionSummary("");
+        }
+      }));
+    }
+    if (state.qualityReports.some((report) => active(report.status))) {
+      tasks.push(window.electronApi.mediaRequest<QualityReport[]>(`/quality/projects/${projectId}/reports`).then(setQualityReports));
+    }
+    await Promise.all(tasks);
+  }, [projectId]);
+  const liveRefreshRef = useRef(refreshLiveStatus);
+  liveRefreshRef.current = refreshLiveStatus;
+
+  useEffect(() => {
+    if (!visualSearch.trim() || !projectId) {
+      setVisualSearchResults([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void window.electronApi
+        .mediaRequest<VisualSearchResult[]>(`/media/projects/${projectId}/visual-search?q=${encodeURIComponent(visualSearch)}`)
+        .then((value) => {
+          if (!cancelled) setVisualSearchResults(value);
+        })
+        .catch((err) => {
+          if (!cancelled) setError(err instanceof Error ? err.message : "Visual search failed.");
+        });
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [visualSearch, projectId]);
 
   useEffect(() => {
     if (!projectId || !visualAnalysis) return;
-    for(const scene of visualAnalysis.scenes){const key=`${selectedAssetId}:${scene.scene_index}`;if(!visualFrames[key])void window.electronApi.getVisualFrame(projectId,selectedAssetId,scene.scene_index).then(data=>{if(data)setVisualFrames(current=>({...current,[key]:data}));});}
-  },[projectId,selectedAssetId,visualAnalysis,visualFrames]);
+    for (const scene of visualAnalysis.scenes) {
+      const key = `${selectedAssetId}:${scene.scene_index}`;
+      if (!visualFrames[key]) {
+        void window.electronApi.getVisualFrame(projectId, selectedAssetId, scene.scene_index).then((data) => {
+          if (data) setVisualFrames((current) => ({ ...current, [key]: data }));
+        });
+      }
+    }
+  }, [projectId, selectedAssetId, visualAnalysis, visualFrames]);
 
-  useEffect(() => { let active=true; const run=async()=>{try{if(active) await loadLibrary();}catch(e){if(active)setError(e instanceof Error?e.message:"Could not load project media.");}}; void run(); const timer=window.setInterval(run,2500); return()=>{active=false;window.clearInterval(timer);}; }, [loadLibrary]);
+  useEffect(() => {
+    let active = true;
+    void loadLibraryRef.current().catch((err) => {
+      if (active && backend.state === "connected") setError(err instanceof Error ? err.message : "Could not load project media.");
+    });
+    return () => { active = false; };
+  }, [projectId, backend.state]);
 
-  const choose = async (mode:"files"|"folder") => {
+  useEffect(() => {
+    let active = true;
+    let timer = 0;
+    let polling = false;
+    const poll = async () => {
+      if (polling) return;
+      polling = true;
+      try { await liveRefreshRef.current(); } catch { /* Keep transient polling failures out of the main UI. */ }
+      finally {
+        polling = false;
+        if (active) timer = window.setTimeout(() => void poll(), 5000);
+      }
+    };
+    timer = window.setTimeout(() => void poll(), 5000);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [projectId]);
+
+  const choose = async (mode: "files" | "folder") => {
     setError("");
     try {
-      const paths=await window.electronApi.selectMedia(mode); if(!paths.length || !projectId)return;
-      const result=await window.electronApi.mediaRequest<{imported:string[];errors:{path:string;error:string}[]}>(`/media/projects/${projectId}/import`,"POST",{paths});
-      if(result.errors.length) setError(result.errors.map(x=>`${x.path}: ${x.error}`).join("\n"));
+      const paths = await window.electronApi.selectMedia(mode);
+      if (!paths.length || !projectId) return;
+      const result = await window.electronApi.mediaRequest<{ imported: string[]; errors: { path: string; error: string }[] }>(
+        `/media/projects/${projectId}/import`,
+        "POST",
+        { paths }
+      );
+      if (result.errors.length) {
+        setError(result.errors.map((item) => `${item.path}: ${item.error}`).join("\n"));
+      }
       await loadLibrary();
-    } catch(e){setError(e instanceof Error?e.message:"Media import failed.");}
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Media import failed.");
+    }
   };
-  const addProject=async()=>{const name=window.prompt("Project name");if(!name?.trim())return;try{const p=await window.electronApi.mediaRequest<Project>("/media/projects","POST",{name});setProjectId(p.id);await loadLibrary();}catch(e){setError(e instanceof Error?e.message:"Could not create project.");}};
-  const selectProject=async(id:string)=>{setProjectId(id);setSelectedEditingRequestId("");setViewRevisionId("");setCompareRevisionId("");try{await window.electronApi.mediaRequest(`/media/projects/${id}/activate`,"POST");}catch(e){setError(e instanceof Error?e.message:"Could not open project.");}};
-  const retry=async(id:string)=>{try{await window.electronApi.mediaRequest(`/media/jobs/${id}/retry`,"POST");await loadLibrary();}catch(e){setError(e instanceof Error?e.message:"Retry failed.");}};
-  const startTranscription=async()=>{if(!projectId||!selectedAssetId)return;setError("");try{await window.electronApi.mediaRequest(`/media/projects/${projectId}/assets/${selectedAssetId}/transcribe`,"POST");await loadLibrary();}catch(e){setError(e instanceof Error?e.message:"Could not start transcription.");}};
-  const startVisualAnalysis=async()=>{if(!projectId||!selectedAssetId)return;setError("");try{await window.electronApi.mediaRequest(`/media/projects/${projectId}/assets/${selectedAssetId}/visual-analysis`,"POST");await loadLibrary();}catch(e){setError(e instanceof Error?e.message:"Could not start visual analysis.");}};
-  const generateEditingPlan=async()=>{if(!projectId)return;setError("");try{const result=await window.electronApi.mediaRequest<{request:EditingRequest;revision:PlanRevision}>(`/media/projects/${projectId}/editing-requests`,"POST",{instruction:editingInstruction,asset_ids:selectedMediaOnly?[selectedAssetId]:undefined});setSelectedEditingRequestId(result.request.id);setViewRevisionId(result.revision.id);setEditingInstruction("");await loadLibrary();}catch(e){setError(e instanceof Error?e.message:"Could not generate an editing plan.");}};
-  const reviseEditingPlan=async()=>{if(!projectId||!selectedEditingRequestId)return;setError("");try{const result=await window.electronApi.mediaRequest<{revision:PlanRevision}>(`/media/projects/${projectId}/editing-requests/${selectedEditingRequestId}/revisions`,"POST",{instruction:revisionInstruction});setViewRevisionId(result.revision.id);setRevisionInstruction("");await loadLibrary();}catch(e){setError(e instanceof Error?e.message:"Could not revise the editing plan.");}};
-  const approvePlan=async(revisionId:string)=>{if(!projectId||!selectedEditingRequestId)return;try{await window.electronApi.mediaRequest(`/media/projects/${projectId}/editing-requests/${selectedEditingRequestId}/revisions/${revisionId}/approve`,"POST");await loadLibrary();}catch(e){setError(e instanceof Error?e.message:"Could not approve this plan.");}};
-  const executePlan=async(revisionId:string)=>{try{await window.electronApi.mediaRequest<ExecutionJob>(`/editing-engine/plans/${revisionId}/execute`,"POST");await loadLibrary();}catch(e){setError(e instanceof Error?e.message:"Could not submit execution job.");}};
-  const linkPremiereProject=async()=>{if(!projectId)return;try{await window.electronApi.mediaRequest(`/editing-engine/projects/${projectId}/premiere-link`,"POST");await loadLibrary();}catch(e){setError(e instanceof Error?e.message:"Could not link the active Premiere project.");}};
-  const cancelExecution=async(jobId:string)=>{try{await window.electronApi.mediaRequest(`/editing-engine/jobs/${jobId}/cancel`,"POST");await loadLibrary();}catch(e){setError(e instanceof Error?e.message:"Could not cancel execution job.");}};
-  const reviewExport=async(reportId:string)=>{try{await window.electronApi.mediaRequest(`/quality/reports/${reportId}/reviews`,"POST",undefined,300000);await loadLibrary();}catch(e){setError(e instanceof Error?e.message:"AI quality review failed.");}};
-  const requestQualityRevision=async(report:QualityReport)=>{const selected=(qualityIssueSelection[report.id]??[]).map(key=>report.report?.issues.find(issue=>`${issue.name}:${issue.timestamp_seconds??""}`===key)).filter((item):item is QualityIssue=>Boolean(item));const reason=[qualityRevisionText[report.id]?.trim(),...selected.map(issue=>`Address ${issue.name}: ${issue.message}`)].filter(Boolean).join("\n").slice(0,4000);if(!reason)return;try{await window.electronApi.mediaRequest(`/quality/reports/${report.id}/request-revision`,"POST",{reason});setQualityRevisionText(current=>({...current,[report.id]:""}));setQualityIssueSelection(current=>({...current,[report.id]:[]}));await loadLibrary();}catch(e){setError(e instanceof Error?e.message:"Could not request a revised plan.");}};
-  const approveQuality=async(reportId:string)=>{try{await window.electronApi.mediaRequest(`/quality/reports/${reportId}/approve`,"POST");await loadLibrary();}catch(e){setError(e instanceof Error?e.message:"Could not approve verified export.");}};
-  const deliverQuality=async(reportId:string)=>{try{await window.electronApi.mediaRequest(`/quality/reports/${reportId}/deliver`,"POST");await loadLibrary();}catch(e){setError(e instanceof Error?e.message:"Could not mark export delivered.");}};
-  const fmt=(value:unknown)=> typeof value==="number"?value.toLocaleString(undefined,{maximumFractionDigits:2}):value==null?"—":String(value);
-  const size=(n:number)=> n<1024**2?`${(n/1024).toFixed(0)} KB`:`${(n/1024**2).toFixed(1)} MB`;
-  const timecode=(value:number)=>{const hours=Math.floor(value/3600),minutes=Math.floor(value%3600/60),seconds=value%60;return `${String(hours).padStart(2,"0")}:${String(minutes).padStart(2,"0")}:${seconds.toFixed(2).padStart(5,"0")}`;};
-  const selectedTranscriptionJob=jobs.find(job=>job.asset_id===selectedAssetId&&job.kind==="transcription");
-  const selectedVisualJob=jobs.find(job=>job.asset_id===selectedAssetId&&job.kind==="visual_analysis");
-  const selectedAsset=assets.find(item=>item.id===selectedAssetId);
-  const selectedHasKeyframes=selectedAsset?.analysis_results.scene_detection?.status==="complete"&&selectedAsset.analysis_results.keyframe_extraction?.status==="complete";
-  const selectedEditingRequest=editingRequests.find(item=>item.id===selectedEditingRequestId);
-  const selectedPlanRevision=selectedEditingRequest?.revisions.find(item=>item.id===viewRevisionId)??selectedEditingRequest?.revisions.at(-1)??null;
-  const latestPlanRevision=selectedEditingRequest?.revisions.at(-1)??null;
-  const selectedPlanErrors=selectedPlanRevision?.validation?.errors??[];
-  const compareRevision=compareRevisionId!==selectedPlanRevision?.id?selectedEditingRequest?.revisions.find(item=>item.id===compareRevisionId)??null:null;
 
-  return <main className="app-shell"><section className="content">
-    <header className="app-heading"><div><p className="eyebrow">YOUR AI ASSISTED EDITING WORKSPACE</p><h1>AI Video Automation</h1>
-    <p className="subtitle">Bring in footage, tell us what you want, then review and send the approved plan to Premiere.</p></div><div className="project-controls"><label className="project-picker">Current project<select aria-label="Current project" value={projectId} onChange={e=>void selectProject(e.target.value)}>{projects.map(p=><option value={p.id} key={p.id}>{p.name}</option>)}</select></label><button className="secondary" onClick={()=>void addProject()}>New project</button></div></header>
-    <div className="status-row">
-      <div className="status-card connected"><span className="status-dot"/><div><span className="status-label">Desktop application</span><strong>Operational</strong></div></div>
-      <div className={`status-card ${backend.state}`}><span className="status-dot"/><div><span className="status-label">Python backend</span><strong>{backend.state === "connected" ? `${backend.service} v${backend.version}` : backend.state === "starting" ? "Starting…" : backend.message}</strong></div></div>
-      <div className={`status-card ${engine.connected ? "connected" : "disconnected"}`}><span className="status-dot"/><div><span className="status-label">Premiere Pro integration</span><strong>{engine.connected ? `UXP ${engine.plugin_version ?? "connected"} · Premiere ${engine.version ?? "version unknown"}` : "Disconnected · UXP panel required"}</strong></div></div>
-    </div>
-    <nav className="workflow-nav" aria-label="Editing workflow"><a href="#media-step"><span>1</span> Add media</a><a href="#analysis-step"><span>2</span> Analyze</a><a href="#plan-step"><span>3</span> Create a plan</a><a href="#run-step"><span>4</span> Run in Premiere</a><a href="#delivery-step"><span>5</span> Review & deliver</a></nav>
-    <div className="start-here"><b>Start here</b><span>Follow the steps from left to right. Your project and its progress are saved automatically.</span><span className={`connection-pill ${engine.connected?"is-online":"is-offline"}`}>{engine.connected?"Premiere connected":"Premiere disconnected · connect the UXP panel before running a plan"}</span></div>
-    <details className="integration-details"><summary>Connection details and setup</summary><div className="editing-sources"><b>Premiere bridge status:</b> {engine.message}{engine.connected&&<><br/><b>Runtime API capabilities:</b> {engine.capabilities?.join(", ")||"None reported"}<br/><b>Verification:</b> API presence only; live Premiere behavior has not been verified on this machine.</>}<br/><b>Setup:</b> In Adobe UXP Developer Tool, add <code>premiere-uxp/manifest.json</code>, then load it in Premiere Pro 25.6 or newer. Start the app and press Connect in the plugin panel. Backend address: <code>http://127.0.0.1:8008</code>.</div></details>
-    <section className="library" id="media-step">
-      <header className="library-header"><div><p className="eyebrow">STEP 1</p><h2>Add your footage</h2><p className="section-help">Choose a project, then import video or audio files from your computer.</p></div></header>
-      <div className="actions"><button onClick={()=>void choose("files")}>Import media</button><button className="secondary" onClick={()=>void choose("folder")}>Import folder</button><span className="file-name">{assets.length} media item{assets.length===1?"":"s"}</span></div>
-      {error&&<p className="error" role="alert">{error}</p>}
-      {tools&&<p className="tool-status">FFmpeg: {tools.ffmpeg.available?tools.ffmpeg.version:tools.ffmpeg.error} · FFprobe: {tools.ffprobe.available?tools.ffprobe.version:tools.ffprobe.error}</p>}
-      {jobs.filter(j=>j.status==="running"||j.status==="queued"||j.status==="failed").map(j=><div className="job-card" key={j.id}><div className="job"><span>{j.filename} · {j.stage} · {j.status}{j.attempts?` · attempt ${j.attempts}`:""}</span>{j.progress_known?<><progress value={j.progress} max="100"/><b>{j.progress}%</b></>:<><span>{j.status==="queued"?"Waiting":"Progress unavailable"}</span><b>—</b></>}</div>{j.completed_stages.length>0&&<small>Completed: {j.completed_stages.join(", ")}</small>}{j.error&&<small className="job-error">{j.error}</small>}{j.status==="failed"&&<button className="tiny" onClick={()=>void retry(j.id)}>Retry</button>}</div>)}
-      {assets.length===0?<div className="empty"><strong>No media imported</strong><span>Choose video, audio, or a folder to add files to this project.</span></div>:<div className="asset-list">{assets.map(a=>{
-        const metadata=a.metadata??{};
-        const statuses=Object.entries(a.analysis_results).map(([name,value])=>`${name}: ${value.status}`);
-        return <article className={`asset ${selectedAssetId===a.id?"selected":""}`} key={a.id}><div className="thumb">{thumbs[a.id]?<img src={thumbs[a.id]} alt=""/>:<span>{a.media_kind.toUpperCase()}</span>}</div><div className="asset-info"><h3>{a.filename}</h3><p className="path" title={a.original_path}>{a.original_path}</p><div className="metadata"><span>{fmt(metadata.format)}</span><span>{fmt(metadata.width)} × {fmt(metadata.height)}</span><span>{fmt(metadata.frame_rate)} fps</span><span>{fmt(metadata.duration)} sec</span><span>{size(a.file_size)}</span><span>V: {fmt(metadata.video_codec)}</span><span>A: {fmt(metadata.audio_codec)} · {fmt(metadata.audio_channels)} ch</span></div>{statuses.length>0&&<div className="analysis-results">{statuses.map(s=><span key={s}>{s}</span>)}</div>}<button className="tiny secondary transcript-select" onClick={()=>{setSelectedAssetId(a.id);setTranscriptSearch("");}}>Transcript</button></div><div className="asset-status"><span className={`badge ${a.analysis_status}`}>{a.analysis_status}</span>{a.thumbnail_error&&<small title={a.thumbnail_error}>Thumbnail unavailable: {a.thumbnail_error}</small>}{a.processing_error&&<small title={a.processing_error}>{a.processing_error}</small>}</div></article>;
-      })}</div>}
-      {selectedAssetId&&<section className="transcript-panel" id="analysis-step"><header className="transcript-header"><div><p className="eyebrow">STEP 2 · AUDIO</p><h2>Analyze selected media</h2><p className="section-help">Transcripts and scene descriptions help the AI build a plan from your footage.</p></div>{transcriptConfigLabel(transcriptionConfig)}<button onClick={()=>void (transcript?.status==="failed"&&selectedTranscriptionJob?retry(selectedTranscriptionJob.id):startTranscription())} disabled={!transcriptionConfig?.configured||transcript?.status==="processing"||transcript?.status==="queued"}>{transcript?.status==="completed"?"Transcription complete":transcript?.status==="processing"||transcript?.status==="queued"?"Transcribing…":transcript?.status==="failed"?"Retry transcription":"Create transcript"}</button></header>
-        {!transcriptionConfig?.configured&&<p className="error transcript-config">OpenAI transcription is not configured. Set <code>OPENAI_API_KEY</code> in the environment and restart the app. The key is read by the backend and is not exposed to the renderer.</p>}
-        {transcript?.error&&<p className="error" role="alert">{transcript.error}</p>}
-        {transcript&&<><div className="transcript-meta"><span>Status: {transcript.status}</span><span>Provider: {transcript.provider} · {transcript.model}</span>{transcript.language&&<span>Language: {transcript.language}</span>}{transcript.speakers.length>0&&<span>Speakers: {transcript.speakers.join(", ")}</span>}</div><input className="transcript-search" type="search" placeholder="Search transcript" value={transcriptSearch} onChange={event=>setTranscriptSearch(event.target.value)}/>
-          {transcript.text&&transcript.segments.length===0&&<p className="transcript-text">{transcript.text}</p>}
-          <div className="transcript-segments">{transcript.segments.filter(segment=>!transcriptSearch||segment.text.toLocaleLowerCase().includes(transcriptSearch.toLocaleLowerCase())).map((segment,index)=><article className="transcript-segment" key={`${segment.start_seconds}-${index}`}><time>{timecode(segment.start_seconds)} – {timecode(segment.end_seconds)}</time>{segment.speaker_id&&<b>{segment.speaker_id}</b>}<span>{segment.text}</span></article>)}</div>
-          {transcript.words.length>0&&<details className="word-timestamps"><summary>Word timestamps ({transcript.words.length})</summary><div>{transcript.words.filter(word=>!transcriptSearch||word.text.toLocaleLowerCase().includes(transcriptSearch.toLocaleLowerCase())).map((word,index)=><span key={`${word.start_seconds}-${index}`}><time>{timecode(word.start_seconds)}</time> {word.speaker_id&&<b>{word.speaker_id} </b>}{word.text}</span>)}</div></details>}
-          <div className="pause-analysis"><h3>Detected pauses</h3><p>Silence is measured locally and is not automatically removed. Non-silent intervals are candidates and are not guaranteed to contain speech.</p>{transcript.audio_analysis?.silence_intervals?.length?<ul>{transcript.audio_analysis.silence_intervals.map((pause,index)=><li key={`${pause.start_seconds}-${index}`}>{timecode(pause.start_seconds)} – {timecode(pause.end_seconds)} · {pause.duration_seconds.toFixed(2)}s pause{pause.previous_word_index!==null&&pause.next_word_index!==null?` · between transcript words ${pause.previous_word_index+1} and ${pause.next_word_index+1}`:""}</li>)}</ul>:<p>No pauses above the detection threshold were found.</p>}{transcript.audio_analysis?.speech_candidates?.length>0&&<details><summary>Non-silent interval candidates ({transcript.audio_analysis.speech_candidates.length})</summary><ul>{transcript.audio_analysis.speech_candidates.map((interval,index)=><li key={`${interval.start_seconds}-${index}`}>{timecode(interval.start_seconds)} – {timecode(interval.end_seconds)} · {interval.duration_seconds.toFixed(2)}s · {interval.word_indexes.length} timestamped words</li>)}</ul></details>}</div>
-        </>}
-      </section>}
-      {selectedAssetId&&selectedAsset?.media_kind==="video"&&<section className="transcript-panel visual-panel"><header className="transcript-header"><div><p className="eyebrow">VISUAL INTELLIGENCE</p><h2>Scene descriptions</h2></div><span className={`transcription-config-badge ${visualConfig?.configured?"configured":"missing"}`}>{visualConfig?.configured?`${visualConfig.provider} · ${visualConfig.model}`:"API key required"}</span><button onClick={()=>void (visualAnalysis?.status==="failed"&&selectedVisualJob?retry(selectedVisualJob.id):startVisualAnalysis())} disabled={!visualConfig?.configured||!selectedHasKeyframes||visualAnalysis?.status==="processing"||visualAnalysis?.status==="queued"}>{visualAnalysis?.status==="completed"?"Analysis complete":visualAnalysis?.status==="processing"||visualAnalysis?.status==="queued"?"Analyzing scenes…":visualAnalysis?.status==="failed"?"Retry visual analysis":selectedHasKeyframes?"Analyze selected video":"Waiting for local keyframes"}</button></header>
-        {!visualConfig?.configured&&<p className="error transcript-config">Visual analysis requires <code>OPENAI_API_KEY</code> in the backend environment. The key is not exposed to the renderer.</p>}
-        {visualAnalysis?.error&&<p className="error" role="alert">{visualAnalysis.error}</p>}
-        {visualAnalysis&&<div className="transcript-meta"><span>Status: {visualAnalysis.status}</span><span>Provider: {visualAnalysis.provider} · {visualAnalysis.model}</span><span>Sampling: every {visualConfig?.sample_every??1} scene, up to {visualConfig?.max_frames??80} frames</span></div>}
-        {visualAnalysis?.scenes?.map(scene=><article className="visual-scene" key={scene.scene_index}><div className="visual-scene-frame">{visualFrames[`${selectedAssetId}:${scene.scene_index}`]?<img src={visualFrames[`${selectedAssetId}:${scene.scene_index}`]} alt={`Frame at ${timecode(scene.frame_timestamp_seconds)}`}/>:<span>Frame unavailable</span>}</div><div className="visual-scene-info"><time>{timecode(scene.start_seconds)} – {timecode(scene.end_seconds)} · sampled at {timecode(scene.frame_timestamp_seconds)}</time><p>{scene.description}</p><div className="analysis-results">{scene.subjects.map(value=><span key={`subject:${value}`}>Subject: {value}</span>)}{scene.objects.map(value=><span key={`object:${value}`}>Object: {value}</span>)}{scene.actions.map(value=><span key={`action:${value}`}>{value}</span>)}{scene.framing&&<span>{scene.framing}</span>}</div>{scene.visual_events.length>0&&<p>Visual events: {scene.visual_events.join(", ")}</p>}{scene.on_screen_text.length>0&&<p>On-screen text: {scene.on_screen_text.join(" · ")}</p>}{scene.editing_moments.length>0&&<p>Potentially useful moments: {scene.editing_moments.join(" · ")}</p>}<p className="spoken-context">{scene.speech_present===null?"No transcript available for speech correlation":scene.speech_present?`Spoken during scene: ${scene.spoken_text}`:"No transcript speech overlaps this scene"}{scene.confidence!==null&&` · Model clarity estimate ${(scene.confidence*100).toFixed(0)}%`}</p></div></article>)}
-        <div className="visual-search"><h3>Search analyzed footage</h3><input className="transcript-search" type="search" placeholder="Search subjects, objects, actions, descriptions, or transcript text" value={visualSearch} onChange={event=>setVisualSearch(event.target.value)}/>{visualSearch&&<ul>{visualSearchResults.map((result,index)=><li key={`${result.asset_id}:${result.scene.scene_index}:${index}`}><button className="tiny secondary" onClick={()=>setSelectedAssetId(result.asset_id)}>{result.filename} · {timecode(result.scene.start_seconds)} — {result.scene.description}</button></li>)}{visualSearchResults.length===0&&<li>No matching analyzed scenes.</li>}</ul>}</div>
-      </section>}
-      <section className="transcript-panel editing-workspace" id="plan-step"><header className="transcript-header"><div><p className="eyebrow">STEP 3</p><h2>Describe the edit you want</h2><p className="section-help">The AI uses your instruction and analyzed footage to draft an editable plan for your review.</p></div><span className={`transcription-config-badge ${editingPlanConfig?.configured?"configured":"missing"}`}>{editingPlanConfig?.configured?`${editingPlanConfig.provider} · ${editingPlanConfig.model}`:"API key required"}</span></header>
-        {!editingPlanConfig?.configured&&<p className="error transcript-config">Plan generation requires <code>OPENAI_API_KEY</code> in the backend environment. The key is never sent to the renderer.</p>}
-        <label className="editing-label" htmlFor="editing-instructions">Describe the video you want</label><textarea id="editing-instructions" className="editing-instructions" value={editingInstruction} onChange={event=>setEditingInstruction(event.target.value)} placeholder="For example: Make a concise 90-second product story for small business owners. Open with a strong customer statement, keep the product demo, add captions, and avoid the setup discussion." maxLength={12000}/>
-        <div className="editing-controls"><label><input type="checkbox" checked={selectedMediaOnly} onChange={event=>setSelectedMediaOnly(event.target.checked)} disabled={selectedAsset?.media_kind!=="video"}/> Use selected video only{selectedAsset&&` (${selectedAsset.filename})`}</label><button onClick={()=>void generateEditingPlan()} disabled={!editingPlanConfig?.configured||editingInstruction.trim().length<5||assets.length===0||(selectedMediaOnly&&selectedAsset?.media_kind!=="video")}>{editingPlanConfig?.configured?"Generate editing plan":"Configure API key to generate"}</button></div>
-        {editingRequests.length>0&&<label className="editing-label">Previous editing requests <select value={selectedEditingRequestId} onChange={event=>{setSelectedEditingRequestId(event.target.value);setViewRevisionId("");setCompareRevisionId("");}}>{editingRequests.map(item=><option key={item.id} value={item.id}>{item.natural_language.slice(0,100)} · {item.status}</option>)}</select></label>}
-        {selectedEditingRequest&&<><p className="editing-original-request"><b>Original request:</b> {selectedEditingRequest.natural_language}</p><p className="editing-sources"><b>Source context:</b> {selectedEditingRequest.source_asset_ids.map(id=>assets.find(asset=>asset.id===id)?.filename??id).join(", ")}</p>
-          {selectedEditingRequest.revisions.length>0&&<div className="revision-controls"><label className="editing-label">View revision <select value={selectedPlanRevision?.id??""} onChange={event=>setViewRevisionId(event.target.value)}>{selectedEditingRequest.revisions.map(revision=><option key={revision.id} value={revision.id}>Revision {revision.revision} · {revision.status}{revision.approval_status==="approved"?" · approved":""}</option>)}</select></label><label className="editing-label">Compare with <select value={compareRevisionId} onChange={event=>setCompareRevisionId(event.target.value)}><option value="">Choose revision</option>{selectedEditingRequest.revisions.filter(revision=>revision.id!==selectedPlanRevision?.id).map(revision=><option key={revision.id} value={revision.id}>Revision {revision.revision} · {revision.status}</option>)}</select></label></div>}
-          {selectedPlanRevision?.revision_instruction&&<p className="editing-original-request"><b>Revision instruction:</b> {selectedPlanRevision.revision_instruction}</p>}
-          <div className="plan-status"><b>Revision status: {selectedPlanRevision?.status??"Queued"}</b>{selectedPlanRevision?.validation&&<span>{selectedPlanRevision.validation.valid?"Validated":"Validation rejected"}</span>}{selectedPlanRevision?.approval_status==="approved"&&<span>Approved for future execution</span>}</div>
-          {selectedPlanRevision?.error&&<p className="error" role="alert">{selectedPlanRevision.error}</p>}
-          {selectedPlanErrors.length>0&&<ul className="plan-errors">{selectedPlanErrors.map((item,index)=><li key={index}>{item}</li>)}</ul>}
-          {selectedPlanRevision?.plan&&<><div className="plan-overview"><div><small>Target</small><b>{selectedPlanRevision.plan.interpretation.target_duration_seconds.toFixed(1)} sec · {selectedPlanRevision.plan.interpretation.aspect_ratio}</b></div><div><small>Style and pacing</small><b>{selectedPlanRevision.plan.interpretation.style} · {selectedPlanRevision.plan.interpretation.pacing}</b></div><div><small>Audience and purpose</small><b>{selectedPlanRevision.plan.interpretation.audience} · {selectedPlanRevision.plan.interpretation.purpose}</b></div><div><small>Export suggestion</small><b>{selectedPlanRevision.plan.export_settings.resolution_width} × {selectedPlanRevision.plan.export_settings.resolution_height} · {selectedPlanRevision.plan.export_settings.frame_rate} fps · {selectedPlanRevision.plan.export_settings.container}</b></div></div>
-            <div className="plan-decisions"><h3>Editing decisions</h3>{selectedPlanRevision.plan.decisions.map((decision,index)=><article key={`${decision.operation}-${index}`}><span className={`plan-class ${decision.operation_class}`}>{decision.operation_class}</span><b>{decision.operation.replaceAll("_"," ")}</b><span>{decision.rationale}</span></article>)}</div><p className="editing-original-request"><b>Required topics:</b> {selectedPlanRevision.plan.interpretation.required_topics.join(", ")||"None specified"} · <b>Exclude:</b> {selectedPlanRevision.plan.interpretation.exclusions.join(", ")||"None specified"}</p>
-            <h3>Ordered segments ({selectedPlanRevision.plan.segments.length})</h3><div className="plan-segments">{selectedPlanRevision.plan.segments.map((segment,index)=><article className="plan-segment" key={segment.segment_id}><header><b>{index+1}. {segment.purpose}</b><span className={`plan-class ${segment.operation_class}`}>{segment.operation_class}</span></header><p><b>Source:</b> {assets.find(asset=>asset.id===segment.source_asset_id)?.filename??segment.source_asset_id} · {timecode(segment.source_in_seconds)}–{timecode(segment.source_out_seconds)}</p><p><b>Timeline:</b> {timecode(segment.timeline_start_seconds)}–{timecode(segment.timeline_end_seconds)} · {segment.transition_from_previous??"opening cut"}</p><p>{segment.audio_instructions}{segment.captions_enabled?" · Captions enabled":" · Captions off"}</p>{segment.transcript_evidence?.map((item,evidenceIndex)=><small key={evidenceIndex}><b>Transcript:</b> “{item.text}”{item.speaker_id&&` · ${item.speaker_id}`} · {timecode(item.start_seconds)}–{timecode(item.end_seconds)}</small>)}{segment.transcript_refs.length>0&&!segment.transcript_evidence?.length&&<small>Transcript references: {segment.transcript_refs.join(", ")}</small>}{segment.visual_evidence?.filter(item=>!item.b_roll).map(item=><small key={item.ref_id}><b>Visual scene:</b> {item.filename} · {timecode(item.start_seconds)}–{timecode(item.end_seconds)} · {item.description}</small>)}{segment.b_roll_placements.map((placement,placementIndex)=>{const evidence=segment.visual_evidence?.find(item=>item.ref_id===placement.visual_scene_ref);return <small key={`${placement.visual_scene_ref}:${placementIndex}`}><b>B-roll:</b> {evidence?.filename??"Selected footage"} · Source {timecode(placement.source_in_seconds)}–{timecode(placement.source_out_seconds)} → timeline {timecode(placement.timeline_start_seconds)}–{timecode(placement.timeline_end_seconds)} · {placement.purpose}{evidence?` · ${evidence.description}`:""}</small>;})}{segment.titles_overlays.map((overlay,overlayIndex)=><small key={overlayIndex}>Overlay: “{overlay.text}” · {overlay.purpose} · {timecode(overlay.timeline_start_seconds)}–{timecode(overlay.timeline_end_seconds)}</small>)}</article>)}</div>
-            <div className="plan-notes"><p><b>Audio:</b> {selectedPlanRevision.plan.global_audio_instructions}</p><p><b>Captions:</b> {selectedPlanRevision.plan.caption_instructions}</p><p><b>Intro:</b> {selectedPlanRevision.plan.intro_instructions}</p><p><b>Outro:</b> {selectedPlanRevision.plan.outro_instructions}</p><p><b>Branding:</b> {selectedPlanRevision.plan.interpretation.branding_requirements}</p><p><b>Music:</b> {selectedPlanRevision.plan.interpretation.music_preference}</p></div>
-          </>}
-          {compareRevision&&<div className="revision-compare"><h3>Revision comparison</h3><div><section><b>Revision {compareRevision.revision}</b>{compareRevision.plan?<p>{compareRevision.plan.segments.map(segment=>`${assets.find(asset=>asset.id===segment.source_asset_id)?.filename??segment.source_asset_id} ${timecode(segment.source_in_seconds)}–${timecode(segment.source_out_seconds)} · ${segment.purpose}`).join(" → ")}</p>:<p>{compareRevision.status}: {compareRevision.error??"No plan available"}</p>}</section><section><b>Revision {selectedPlanRevision?.revision}</b>{selectedPlanRevision?.plan?<p>{selectedPlanRevision.plan.segments.map(segment=>`${assets.find(asset=>asset.id===segment.source_asset_id)?.filename??segment.source_asset_id} ${timecode(segment.source_in_seconds)}–${timecode(segment.source_out_seconds)} · ${segment.purpose}`).join(" → ")}</p>:<p>{selectedPlanRevision?.status}: {selectedPlanRevision?.error??"No plan available"}</p>}</section></div></div>}
-          {selectedPlanRevision?.status==="completed"&&selectedPlanRevision.validation?.valid&&<button className="approve-plan" onClick={()=>void approvePlan(selectedPlanRevision.id)} disabled={selectedPlanRevision.approval_status==="approved"}>{selectedPlanRevision.approval_status==="approved"?"Approved plan":"Approve validated plan"}</button>}
-          {selectedPlanRevision?.approval_status==="approved"&&<div className="plan-status" id="run-step"><span>Premiere: {engine.connected?`Connected · ${engine.capabilities?.join(", ")||"no capabilities"}`:"Disconnected"} · Unsupported operations block execution before editing.</span>{engine.connected&&engine.project_guid&&<button className="tiny secondary" onClick={()=>void linkPremiereProject()}>{premiereProjectLink?.premiere_project_guid===engine.project_guid?`Linked: ${premiereProjectLink.premiere_project_name}`:`Link active Premiere project (${engine.project_name??engine.project_guid})`}</button>}<button onClick={()=>void executePlan(selectedPlanRevision.id)} disabled={!engine.connected||!engine.project_guid||premiereProjectLink?.premiere_project_guid!==engine.project_guid}>Execute approved plan in Premiere</button>{!engine.connected&&<small>Connect the Premiere UXP panel before submitting execution.</small>}{engine.connected&&premiereProjectLink?.premiere_project_guid!==engine.project_guid&&<small>Link the intended Premiere project to this app project first. Execution is blocked until the project IDs match.</small>}</div>}
-          {executionJobs.length>0&&<div className="plan-decisions"><p className="eyebrow">STEP 4</p><h3>Premiere execution history</h3><p className="section-help">Approved plans run in Premiere when its UXP panel is connected and the correct project is linked.</p>{executionJobs.map(job=><article key={job.id}><b>Revision {job.revision} · {job.status}</b><span>{job.readiness?.reason??job.error??`${job.operations.length} operations`}</span>{!(["completed","failed","cancelled"].includes(job.status))&&<button className="tiny secondary" onClick={()=>void cancelExecution(job.id)}>Cancel job</button>}{job.operations.map(op=><small key={op.id}>{op.kind.replaceAll("_"," ")} · {op.status}{op.supported?"":" · unsupported by current Premiere adapter"}</small>)}</article>)}</div>}
-          {qualityReports.length>0&&<div className="plan-decisions" id="delivery-step"><p className="eyebrow">STEP 5</p><h3>Review and deliver</h3><p className="section-help">Check the export report, request changes if needed, then approve and record delivery.</p>{qualityReports.map(report=><article key={report.id}><b>{report.status==="verifying"||report.status==="queued"?"Verification in progress":report.status==="failed"||report.status==="completed"&&!report.verified?"Failed verification":report.approval_status==="revision_requested"?"Revision requested":report.delivery_status==="delivered"?"Delivered":report.approval_status==="approved"?"Approved":report.verified?"Awaiting approval":"Quality review required"}</b><span>{report.output_path}</span><span>{report.report?.summary??report.error??"Premiere export recorded; waiting for FFprobe and FFmpeg checks."}</span>{report.metadata&&<small>{String(report.metadata.width??"?")}×{String(report.metadata.height??"?")} · {Number(report.metadata.duration??0).toFixed(2)} sec · {String(report.metadata.frame_rate??"?")} fps · V:{String(report.metadata.video_codec??"?")} A:{String(report.metadata.audio_codec??"none")}</small>}{report.sha256&&<small>SHA-256 · {report.sha256}</small>}{report.report&&<small>Critical {report.report.counts.critical??0} · Major {report.report.counts.major??0} · Minor {report.report.counts.minor??0} · Informational {report.report.counts.informational??0}</small>}{report.report?.issues.map((issue,index)=><label className="editing-original-request" key={`${issue.name}:${issue.timestamp_seconds}:${index}`}><input type="checkbox" checked={(qualityIssueSelection[report.id]??[]).includes(`${issue.name}:${issue.timestamp_seconds??""}`)} onChange={event=>setQualityIssueSelection(current=>({...current,[report.id]:event.target.checked?[...(current[report.id]??[]),`${issue.name}:${issue.timestamp_seconds??""}`]:(current[report.id]??[]).filter(key=>key!==`${issue.name}:${issue.timestamp_seconds??""}`)}))}/><b>{issue.severity.toUpperCase()}</b> · {issue.message}{issue.timestamp_seconds!==null?` · ${timecode(issue.timestamp_seconds)}`:""}</label>)}{report.status==="completed"&&<div className="plan-status"><button className="tiny secondary" onClick={()=>void reviewExport(report.id)}>AI review selected frames</button><button className="tiny secondary" onClick={()=>void window.electronApi.copyOutputPath(report.output_path)}>Copy file path</button><button className="tiny secondary" onClick={()=>void window.electronApi.openOutputFolder(report.output_path)}>Open output folder</button>{report.verified&&report.approval_status!=="approved"&&<button onClick={()=>void approveQuality(report.id)}>Approve verified export</button>}{report.approval_status==="approved"&&report.delivery_status!=="delivered"&&<button onClick={()=>void deliverQuality(report.id)}>Mark delivered</button>}{report.delivery_status==="delivered"&&<small>Delivered {report.delivered_at?new Date(report.delivered_at).toLocaleString():""}</small>}</div>}{report.reviews.map(review=><section key={review.id}><b>AI review · {review.model} (recommendations, not technical verification)</b><p>{review.recommendations.summary}</p>{review.recommendations.recommendations.map((item,index)=><small key={index}>{item.severity} · {item.recommendation} Evidence: {item.evidence}{item.timestamp_seconds!==null?` · ${timecode(item.timestamp_seconds)}`:""}</small>)}</section>)}{(report.status==="completed"||report.status==="failed")&&<><textarea className="editing-instructions" value={qualityRevisionText[report.id]??""} onChange={event=>setQualityRevisionText(current=>({...current,[report.id]:event.target.value}))} placeholder="Describe the correction to request from the AI" maxLength={4000}/><button className="tiny secondary" onClick={()=>void requestQualityRevision(report)}>Request revised plan from selected issues and notes</button></>}</article>)}</div>}
-          {latestPlanRevision&&!["queued","processing"].includes(latestPlanRevision.status)&&<div className="revision-form"><label className="editing-label" htmlFor="revision-instruction">Revise this plan</label><textarea id="revision-instruction" className="editing-instructions" value={revisionInstruction} onChange={event=>setRevisionInstruction(event.target.value)} placeholder="Tell the AI what to change. Previous plan versions are preserved." maxLength={4000}/><button onClick={()=>void reviseEditingPlan()} disabled={!editingPlanConfig?.configured||revisionInstruction.trim().length<3}>Generate next revision</button></div>}
-        </>}
+  const addProject = async () => {
+    const name = window.prompt("Project name");
+    if (!name?.trim()) return;
+    try {
+      const p = await window.electronApi.mediaRequest<Project>("/media/projects", "POST", { name });
+      setProjectId(p.id);
+      setPinnedScenes([]);
+      await loadLibrary();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not create project.");
+    }
+  };
+
+  const selectProject = async (id: string) => {
+    setError("");
+    setJobs([]);
+    setAssets([]);
+    setExecutionJobs([]);
+    setQualityReports([]);
+    setProjectSync(null);
+    setTranscript(null);
+    setVisualAnalysis(null);
+    setProjectId(id);
+    setSelectedEditingRequestId("");
+    setViewRevisionId("");
+    setCompareRevisionId("");
+    setPinnedScenes([]);
+    try {
+      await window.electronApi.mediaRequest(`/media/projects/${id}/activate`, "POST");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not open project.");
+    }
+  };
+
+  const retry = useCallback(async (id: string) => {
+    if (!projectId || !jobs.some((job) => job.id === id)) return;
+    const requestProjectId = projectId;
+    setError("");
+    try {
+      await window.electronApi.mediaRequest(`/media/jobs/${id}/retry`, "POST");
+      const refreshed = await window.electronApi.mediaRequest<Job[]>(`/media/projects/${requestProjectId}/jobs`);
+      if (projectIdRef.current === requestProjectId) setJobs(refreshed);
+    } catch (err) {
+      if (projectIdRef.current === requestProjectId) setError(err instanceof Error ? err.message : "Retry failed.");
+    }
+  }, [projectId, jobs]);
+
+  const removeJob = async (id: string) => {
+    if (!projectId) return;
+    const requestProjectId = projectId;
+    if (!jobs.some((job) => job.id === id)) return;
+    setError("");
+    try {
+      await window.electronApi.mediaRequest(`/media/projects/${requestProjectId}/jobs/${id}`, "DELETE");
+      const refreshed = await window.electronApi.mediaRequest<Job[]>(`/media/projects/${requestProjectId}/jobs`);
+      if (projectIdRef.current === requestProjectId) setJobs(refreshed);
+    } catch (err) {
+      if (projectIdRef.current !== requestProjectId) return;
+      const refreshed = await window.electronApi.mediaRequest<Job[]>(`/media/projects/${requestProjectId}/jobs`).catch(() => null);
+      if (refreshed && !refreshed.some((job) => job.id === id)) {
+        setJobs(refreshed);
+        return;
+      }
+      setError(err instanceof Error ? err.message : "Could not remove the finished job.");
+    }
+  };
+
+  const startTranscription = async () => {
+    if (!projectId || !selectedAssetId) return;
+    setError("");
+    try {
+      await window.electronApi.mediaRequest(`/media/projects/${projectId}/assets/${selectedAssetId}/transcribe?mode=${diarizationMode}`, "POST");
+      setJobs(await window.electronApi.mediaRequest<Job[]>(`/media/projects/${projectId}/jobs`));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not start transcription.");
+    }
+  };
+
+  const startVisualAnalysis = useCallback(async () => {
+    if (!projectId || !selectedAssetId) return;
+    setError("");
+    try {
+      await window.electronApi.mediaRequest(`/media/projects/${projectId}/assets/${selectedAssetId}/visual-analysis`, "POST");
+      setJobs(await window.electronApi.mediaRequest<Job[]>(`/media/projects/${projectId}/jobs`));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not start visual analysis.");
+    }
+  }, [projectId, selectedAssetId]);
+
+  const selectAsset = useCallback((assetId: string) => setSelectedAssetId(assetId), []);
+
+  const generateEditingPlan = async () => {
+    if (!projectId) return;
+    setPlanGenerationBusy(true);
+    setPlanGenerationFeedback("");
+    setError("");
+    try {
+      const result = await window.electronApi.mediaRequest<{ request: EditingRequest; revision: PlanRevision }>(
+        `/media/projects/${projectId}/editing-requests`,
+        "POST",
+        { instruction: editingInstruction, asset_ids: selectedMediaOnly ? [selectedAssetId] : undefined }
+      );
+      setSelectedEditingRequestId(result.request.id);
+      setViewRevisionId(result.revision.id);
+      setEditingRequests((current) => [result.request, ...current.filter((item) => item.id !== result.request.id)]);
+      setPlanGenerationFeedback("Plan request queued. The result and any issue will appear here when processing finishes.");
+    } catch (err) {
+      setPlanGenerationFeedback(actionableError(err, "Generate editing plan"));
+    } finally {
+      setPlanGenerationBusy(false);
+    }
+  };
+
+  const reviseEditingPlan = async () => {
+    if (!projectId || !selectedEditingRequestId) return;
+    setError("");
+    try {
+      const result = await window.electronApi.mediaRequest<{ revision: PlanRevision }>(
+        `/media/projects/${projectId}/editing-requests/${selectedEditingRequestId}/revisions`,
+        "POST",
+        { instruction: revisionInstruction }
+      );
+      setViewRevisionId(result.revision.id);
+      setRevisionInstruction("");
+      setEditingRequests(await window.electronApi.mediaRequest<EditingRequest[]>(`/media/projects/${projectId}/editing-requests`));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not revise the editing plan.");
+    }
+  };
+
+  const approvePlan = async (revisionId: string) => {
+    if (!projectId || !selectedEditingRequestId) return;
+    try {
+      await window.electronApi.mediaRequest(
+        `/media/projects/${projectId}/editing-requests/${selectedEditingRequestId}/revisions/${revisionId}/approve`,
+        "POST"
+      );
+      setEditingRequests(await window.electronApi.mediaRequest<EditingRequest[]>(`/media/projects/${projectId}/editing-requests`));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not approve this plan.");
+    }
+  };
+
+  const executePlan = async (revisionId: string) => {
+    setStep4Error("");
+    setExecutionSummary("");
+    setExecutionBusy(true);
+    try {
+      const job = await window.electronApi.mediaRequest<ExecutionJob>(`/editing-engine/plans/${revisionId}/execute`, "POST", { target_sequence_id: targetSequenceId || null, force_replace: forceRePlace });
+      setExecutionSummary(`${forceRePlace ? "Force re-place queued" : "Execution queued"} · ${job.operations.length} Premiere operations.`);
+      setExecutionJobs((current) => [job, ...current.filter((item) => item.id !== job.id)]);
+    } catch (err) {
+      setStep4Error(actionableError(err, "Execute approved plan in Premiere"));
+    } finally {
+      setExecutionBusy(false);
+    }
+  };
+
+  const linkPremiereProject = async () => {
+    if (!projectId) return;
+    try {
+      const link = await window.electronApi.mediaRequest<PremiereProjectLink>(`/editing-engine/projects/${projectId}/premiere-link`, "POST");
+      setPremiereProjectLink(link);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not link the active Premiere project.");
+    }
+  };
+
+  const cancelExecution = async (jobId: string) => {
+    try {
+      await window.electronApi.mediaRequest(`/editing-engine/jobs/${jobId}/cancel`, "POST");
+      setExecutionJobs(await window.electronApi.mediaRequest<ExecutionJob[]>(`/editing-engine/projects/${projectId}/jobs`));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not cancel execution job.");
+    }
+  };
+
+  const clearExecutionHistory = async () => {
+    if (!projectId || clearingExecutionHistory) return;
+    setClearingExecutionHistory(true);
+    setExecutionHistoryFeedback("");
+    try {
+      await window.electronApi.mediaRequest(`/editing-engine/projects/${projectId}/jobs/history`, "DELETE");
+      setExecutionJobs(await window.electronApi.mediaRequest<ExecutionJob[]>(`/editing-engine/projects/${projectId}/jobs`));
+      setExecutionHistoryFeedback("History cleared.");
+    } catch (err) {
+      setExecutionHistoryFeedback(actionableError(err, "Clear history"));
+    } finally { setClearingExecutionHistory(false); }
+  };
+
+  const reviewExport = async (reportId: string) => {
+    try {
+      await window.electronApi.mediaRequest(`/quality/reports/${reportId}/reviews`, "POST", undefined, 300000);
+      setQualityReports(await window.electronApi.mediaRequest<QualityReport[]>(`/quality/projects/${projectId}/reports`));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "AI quality review failed.");
+    }
+  };
+
+  const requestQualityRevision = async (report: QualityReport) => {
+    const selected = (qualityIssueSelection[report.id] ?? [])
+      .map((key) => report.report?.issues.find((issue) => `${issue.name}:${issue.timestamp_seconds ?? ""}` === key))
+      .filter((item): item is QualityIssue => Boolean(item));
+    const reason = [
+      qualityRevisionText[report.id]?.trim(),
+      ...selected.map((issue) => `Address ${issue.name}: ${issue.message}`),
+    ]
+      .filter(Boolean)
+      .join("\n")
+      .slice(0, 4000);
+    if (!reason) return;
+    try {
+      await window.electronApi.mediaRequest(`/quality/reports/${report.id}/request-revision`, "POST", { reason });
+      setQualityRevisionText((current) => ({ ...current, [report.id]: "" }));
+      setQualityIssueSelection((current) => ({ ...current, [report.id]: [] }));
+      setQualityReports(await window.electronApi.mediaRequest<QualityReport[]>(`/quality/projects/${projectId}/reports`));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not request a revised plan.");
+    }
+  };
+
+  const approveQuality = async (reportId: string) => {
+    try {
+      await window.electronApi.mediaRequest(`/quality/reports/${reportId}/approve`, "POST");
+      setQualityReports(await window.electronApi.mediaRequest<QualityReport[]>(`/quality/projects/${projectId}/reports`));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not approve verified export.");
+    }
+  };
+
+  const deliverQuality = async (reportId: string) => {
+    try {
+      await window.electronApi.mediaRequest(`/quality/reports/${reportId}/deliver`, "POST");
+      setQualityReports(await window.electronApi.mediaRequest<QualityReport[]>(`/quality/projects/${projectId}/reports`));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not mark export delivered.");
+    }
+  };
+
+  const togglePinScene = useCallback((scene: PinnedSceneNote) => {
+    setPinnedScenes((current) =>
+      current.some((item) => item.id === scene.id)
+        ? current.filter((item) => item.id !== scene.id)
+        : [...current, scene]
+    );
+  }, []);
+  const pinnedSceneIds = useMemo(() => pinnedScenes.map((scene) => scene.id), [pinnedScenes]);
+
+  const togglePinTranscript = (note: PinnedTranscriptNote) => {
+    setPinnedTranscript((current) => current.some((item) => item.id === note.id)
+      ? current.filter((item) => item.id !== note.id)
+      : [...current, note]);
+  };
+
+  const removeAsset = async (asset: Asset) => {
+    if (!projectId) return;
+    setError("");
+    try {
+      await window.electronApi.mediaRequest(`/media/projects/${projectId}/assets/${asset.id}`, "DELETE");
+      if (selectedAssetId === asset.id) {
+        setSelectedAssetId("");
+        setTranscript(null);
+        setVisualAnalysis(null);
+      }
+      setPinnedScenes((current) => current.filter((item) => !item.id.startsWith(`${asset.id}:`)));
+      setPinnedTranscript((current) => current.filter((item) => !item.id.startsWith(`${asset.id}:`)));
+      await loadLibrary();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not remove media from this project.");
+    }
+  };
+
+  const selectedTranscriptionJob = jobs.find((job) => job.asset_id === selectedAssetId && job.kind === "transcription");
+  const selectedVisualJob = jobs.find((job) => job.asset_id === selectedAssetId && job.kind === "visual_analysis");
+  const selectedAsset = assets.find((item) => item.id === selectedAssetId);
+  const selectedHasKeyframes =
+    selectedAsset?.analysis_results.scene_detection?.status === "complete" &&
+    selectedAsset.analysis_results.keyframe_extraction?.status === "complete";
+  const selectedEditingRequest = editingRequests.find((item) => item.id === selectedEditingRequestId);
+  const selectedPlanRevision =
+    selectedEditingRequest?.revisions.find((item) => item.id === viewRevisionId) ??
+    selectedEditingRequest?.revisions.at(-1) ??
+    null;
+  const latestPlanRevision = selectedEditingRequest?.revisions.at(-1) ?? null;
+  const compareRevision =
+    compareRevisionId !== selectedPlanRevision?.id
+      ? (selectedEditingRequest?.revisions.find((item) => item.id === compareRevisionId) ?? null)
+      : null;
+
+  const activeJobs = jobs.filter((job) => job.status === "running" || job.status === "queued" || job.status === "failed" || job.status === "partial");
+  const oldJobs = jobs.filter((job) => ["succeeded", "completed", "cancelled"].includes(job.status));
+  const openAiReady = Boolean(editingPlanConfig?.configured);
+  const hasGenerationContext = Boolean(transcript?.status === "completed" || visualAnalysis?.status === "completed") || assets.some((asset) => Object.values(asset.analysis_results ?? {}).some((result) => result.status === "complete"));
+  const canGeneratePlan = openAiReady && hasGenerationContext;
+  const bridgeLabel = engine.engine === "premiere_cep" ? "CEP" : "UXP";
+  return (
+    <main className={`app-shell ${stepSuccess ? "step-success-flash" : ""}`} data-active-step={activeStep}>
+      <div className="app-titlebar">
+        <span className="titlebar-brand">◈ <strong>THEPODPRODUCTION</strong></span>
+        <div className="titlebar-controls" aria-label="Window controls">
+          <button type="button" className="window-control" aria-label="Minimize window" onClick={() => void window.electronApi.controlWindow("minimize")}><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6h8" /></svg></button>
+          <button type="button" className="window-control" aria-label="Maximize window" onClick={() => void window.electronApi.controlWindow("toggle-maximize")}><svg viewBox="0 0 12 12" aria-hidden="true"><rect x="2.25" y="2.25" width="7.5" height="7.5" rx=".8" /></svg></button>
+          <button type="button" className="window-control titlebar-close" aria-label="Close window" onClick={() => void window.electronApi.controlWindow("close")}><svg viewBox="0 0 12 12" aria-hidden="true"><path d="m3 3 6 6M9 3 3 9" /></svg></button>
+        </div>
+      </div>
+      <section className="content">
+        <header className="studio-header">
+          <div className="studio-project"><strong>ThePodProduction</strong><span>/</span><select aria-label="Current project" value={projectId} onChange={(event) => void selectProject(event.target.value)}>{projects.map((project) => <option value={project.id} key={project.id}>{project.name}</option>)}</select><button type="button" className="tiny secondary" onClick={() => void addProject()}>New project</button></div>
+          <div className={`connection-pill ${engine.connected ? "is-online" : "is-offline"}`} aria-live="polite"><i className="status-dot" />{engine.connected ? `Premiere · ${engine.project_name ?? "Project.prproj"}` : "Premiere Disconnected"}</div>
+          <details className="settings-drawer"><summary aria-label="Settings and warnings" title="Settings and warnings">⚙</summary><div className="settings-drawer-body"><label className="auto-advance-setting"><input type="checkbox" checked={autoAdvance} onChange={(event) => { setAutoAdvance(event.target.checked); localStorage.setItem("thepod-auto-advance", String(event.target.checked)); }} /> Auto-Advance After Successful Steps</label><div className="status-row"><div className="status-card connected"><span className="status-dot"/><div><span className="status-label">Desktop app</span><strong>Operational</strong></div></div><div className={`status-card ${backend.state}`}><span className="status-dot"/><div><span className="status-label">Python backend</span><strong>{backend.state === "connected" ? `${backend.service} v${backend.version}` : backend.state === "starting" ? "Starting…" : backend.message}</strong></div></div><div className={`status-card ${openAiReady ? "connected" : "warning"}`}><span className="status-dot"/><div><span className="status-label">AI provider</span><strong>{openAiReady ? `OpenAI · ${editingPlanConfig?.model}` : "Plan Generation Optional"}</strong></div></div></div><details className="integration-details"><summary>Premiere and environment details</summary><p>{engine.message}</p><p>FFmpeg {tools?.ffmpeg.version ?? (tools?.ffmpeg.available ? "ready" : tools?.ffmpeg.error ?? "missing")} · FFprobe {tools?.ffprobe.version ?? (tools?.ffprobe.available ? "ready" : tools?.ffprobe.error ?? "missing")}</p></details></div></details>
+        </header>
+
+        <div className="status-row legacy-status-row">
+          <div className="status-card connected">
+            <span className="status-dot" />
+            <div>
+              <span className="status-label">Desktop App</span>
+              <strong>Operational</strong>
+            </div>
+          </div>
+          <div className={`status-card ${backend.state}`}>
+            <span className="status-dot" />
+            <div>
+              <span className="status-label">Python Backend</span>
+              <strong>
+                {backend.state === "connected"
+                  ? `${backend.service} v${backend.version}`
+                  : backend.state === "starting"
+                    ? "Starting…"
+                    : backend.message}
+              </strong>
+            </div>
+          </div>
+          <div className={`status-card ${engine.connected ? "connected" : "disconnected"}`}>
+            <span className="status-dot" />
+            <div>
+              <span className="status-label">Premiere Pro Bridge</span>
+              <strong>
+                {engine.connected
+                  ? `${bridgeLabel} ${engine.plugin_version ?? ""} · Premiere ${engine.version ?? "unknown"}`
+                  : "Disconnected · Open Premiere panel"}
+              </strong>
+            </div>
+          </div>
+          <div className={`status-card ${openAiReady ? "connected" : "warning"}`}>
+            <span className="status-dot" />
+            <div>
+              <span className="status-label">AI Provider</span>
+              <strong>{openAiReady ? `OpenAI · ${editingPlanConfig?.model}` : "API key not set (optional for CEP)"}</strong>
+            </div>
+          </div>
+        </div>
+
+        <nav className="workflow-nav" aria-label="Editing workflow">
+          <span className="workflow-progress" style={{ width: `${(activeStep - 1) * 25}%` }} />
+          {(["Media", "Sync & Switch", "Transcript & Plan", "Premiere", "Review"] as const).map((label, index) => {
+            const step = (index + 1) as 1 | 2 | 3 | 4 | 5;
+            const complete = [assets.length > 0, Boolean(projectSync), editingRequests.length > 0, engine.connected, qualityReports.length > 0][index];
+            return <button type="button" key={label} aria-current={activeStep === step ? "step" : undefined} className={`${activeStep === step ? "active" : ""} ${complete ? "is-complete" : ""}`} onClick={() => setActiveStep(step)}><span>{complete ? "✓" : step}</span>{label}</button>;
+          })}
+        </nav>
+
+        {activeStep === 3 && <nav className="step3-subnav" aria-label="Transcript and prompt workspace">
+          <button type="button" className={step3Tab === "transcript" ? "active transcript-tab" : "transcript-tab"} onClick={() => setStep3Tab("transcript")}><span>01</span><strong>Transcript &amp; Pause Analysis</strong><small>Review Speech, Timing, And Scenes</small></button>
+          <button type="button" className={step3Tab === "prompt" ? "active prompt-tab" : "prompt-tab"} onClick={() => setStep3Tab("prompt")}><span>02</span><strong>Guided Prompt Builder</strong><small>Choose Format, Pacing, And Edit Options</small></button>
+        </nav>}
+
+        <details className="integration-details">
+          <summary>
+            <span>Premiere Pro &amp; environment details</span>
+            <span className={`connection-pill ${engine.connected ? "is-online" : "is-offline"}`}>
+              {engine.connected
+                ? `Connected to ${engine.project_name ?? "Premiere project"} (${bridgeLabel})`
+                : "Premiere disconnected"}
+            </span>
+          </summary>
+          <div className="integration-body">
+            <div className="detail-grid">
+              <div>
+                <small>Bridge status</small>
+                <strong>{engine.message}</strong>
+              </div>
+              <div>
+                <small>Active Premiere project</small>
+                <strong>{engine.project_name ? `${engine.project_name}` : "None connected"}</strong>
+              </div>
+              <div>
+                <small>Reported capabilities</small>
+                <strong>{engine.capabilities?.join(", ") || "None reported"}</strong>
+              </div>
+              <div>
+                <small>Local media tools</small>
+                <strong>
+                  FFmpeg {tools?.ffmpeg.version ?? (tools?.ffmpeg.available ? "ready" : tools?.ffmpeg.error ?? "missing")} · FFprobe {tools?.ffprobe.version ?? (tools?.ffprobe.available ? "ready" : tools?.ffprobe.error ?? "missing")}
+                </strong>
+              </div>
+            </div>
+            <p className="editing-sources">
+              <strong>Setup (Premiere Pro 2023+ / CEP):</strong> Extension <code>premiere-cep/</code> is linked with{" "}
+              <code>PlayerDebugMode=1</code> for <code>CSXS.11</code>. Open <strong>Window → Extensions → ThePodProduction (CEP)</strong> and press <strong>Connect</strong>. (DevTools console: <code>http://127.0.0.1:8088</code>; backend: <code>http://127.0.0.1:8008</code>; isolated UXP plugin stays in <code>premiere-uxp/</code>.)
+            </p>
+          </div>
+        </details>
+
+        {backend.state === "starting" && (
+          <p className="callout info">Starting local FastAPI backend… this usually takes 1–3 seconds.</p>
+        )}
+        {error && <ErrorNotice message={error} />}
+
+        <section className={`library ${step3Tab === "prompt" ? "step3-prompt-view" : "step3-transcript-view"}`} id="media-step">
+          <header className="library-header">
+            <div>
+              <p className="eyebrow">STEP 1 · PROJECT MEDIA</p>
+              <h2>Add your footage</h2>
+              <p className="section-help">
+                Import video or audio files from your computer. Local FFmpeg extracts metadata, thumbnails, scene keyframes, and silence intervals automatically.
+              </p>
+            </div>
+            <div className="header-actions">
+              <button type="button" onClick={() => void choose("files")}>
+                + Import media
+              </button>
+              <button type="button" className="secondary" onClick={() => void choose("folder")}>
+                Import folder
+              </button>
+            </div>
+          </header>
+
+          {tools && (
+            <p className="tool-status">
+              {assets.length} media item{assets.length === 1 ? "" : "s"} · FFmpeg {tools.ffmpeg.available ? "ready" : "unavailable"} · FFprobe {tools.ffprobe.available ? "ready" : "unavailable"}
+            </p>
+          )}
+
+          {activeJobs.length > 0 && (
+            <div className="jobs">
+              {activeJobs.map((job) => (
+                <div className="job-card" key={job.id}>
+                  <div className="job">
+                    <span>
+                      <strong>{job.filename}</strong> · {job.status === "failed" ? "Failed" : job.stage.toLowerCase() === job.status.toLowerCase() ? job.status : `${job.stage} · ${job.status}`}
+                      {job.attempts ? ` · Attempt ${job.attempts}` : ""}
+                      {["running", "processing"].includes(job.status) && <span className="inline-spinner" aria-label="Job running" />}
+                    </span>
+                    {job.progress_known ? (
+                      <>
+                        <progress value={job.progress} max="100" />
+                        <b>{job.progress}%</b>
+                      </>
+                    ) : (
+                      <>
+                        <span>{job.status === "queued" ? "Waiting…" : ["running", "processing"].includes(job.status) ? "Processing…" : job.status === "failed" ? "Review Error" : job.status === "partial" ? "Partially Complete" : job.status}</span>
+                        <b>{["running", "processing", "queued"].includes(job.status) ? "—" : ""}</b>
+                      </>
+                    )}
+                  </div>
+                  {job.completed_stages.length > 0 && <small>Completed: {job.completed_stages.join(", ")}</small>}
+                  {job.error && <ErrorNotice message={job.error} compact />}
+                  {(job.status === "failed" || job.status === "partial") && <div className="job-actions">
+                    <button type="button" className="tiny" onClick={() => void retry(job.id)}>Retry job</button>
+                    <button type="button" className="tiny secondary" onClick={() => void removeJob(job.id)}>Remove job</button>
+                  </div>}
+                </div>
+              ))}
+              {oldJobs.length > 0 && <details className="job-history"><summary>Finished jobs ({oldJobs.length})</summary>{oldJobs.map((job) => <article className="job-card finished-job" key={job.id}><span><strong>{job.filename}</strong> · {job.stage} · {job.status}</span><button type="button" className="tiny secondary" onClick={() => void removeJob(job.id)}>Remove job</button></article>)}</details>}
+            </div>
+          )}
+
+          {assets.length === 0 ? (
+            <div className="empty">
+              <strong>No media imported yet</strong>
+              <span>Click <strong>+ Import media</strong> or <strong>Import folder</strong> to add footage to this project.</span>
+            </div>
+          ) : (
+            <div className="asset-list">
+              {assets.map((asset) => {
+                const metadata = asset.metadata ?? {};
+                const statuses = Object.entries(asset.analysis_results).map(([name, value]) => ({
+                  name,
+                  status: value.status,
+                }));
+                const isSelected = selectedAssetId === asset.id;
+                return (
+                  <article className={`asset ${isSelected ? "selected" : ""}`} key={asset.id}>
+                    <div className="thumb">
+                      {thumbs[asset.id] ? <img src={thumbs[asset.id]} alt={asset.filename} /> : <span>{asset.media_kind.toUpperCase()}</span>}
+                    </div>
+                    <div className="asset-info">
+                      <h3>{asset.filename}</h3>
+                      <p className="path" title={asset.original_path}>
+                        {asset.original_path}
+                      </p>
+                      <details className="technical-details"><summary>Media details</summary><div className="metadata">
+                        <span>{fmt(metadata.format)}</span>
+                        <span>
+                          {fmt(metadata.width)} × {fmt(metadata.height)}
+                        </span>
+                        <span>{fmt(metadata.frame_rate)} fps</span>
+                        <span>{fmt(metadata.duration)} sec</span>
+                        <span>{formatBytes(asset.file_size)}</span>
+                        <span>V: {fmt(metadata.video_codec)}</span>
+                        <span>
+                          A: {fmt(metadata.audio_codec)} · {fmt(metadata.audio_channels)} ch
+                        </span>
+                      </div></details>
+                      {statuses.length > 0 && (
+                        <div className="analysis-results">
+                          {statuses.map((item) => (
+                            <span key={item.name} className={item.status === "complete" ? "ok" : ""}>
+                              {item.name.replaceAll("_", " ")}: {item.status}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {asset.media_kind === "audio" || metadata.has_audio ? <button type="button" className={`tiny ${isSelected && asset.media_kind === "audio" ? "accent-active" : "secondary"} transcript-select`} onClick={() => { setSelectedAssetId(asset.id); setTranscriptSearch(""); }}>
+                        {isSelected && asset.media_kind === "audio" ? "Selected for transcript ✓" : "Select for transcript"}
+                      </button> : null}
+                      {asset.media_kind === "video" && <button type="button" className={`tiny ${isSelected ? "accent-active" : "secondary"} transcript-select`} onClick={() => { setSelectedAssetId(asset.id); setTranscriptSearch(""); }}>
+                        {isSelected ? "Inspecting scenes ✓" : "Inspect scenes"}
+                      </button>}
+                      <button type="button" className="tiny secondary" onClick={() => void removeAsset(asset)}>
+                        Remove from project
+                      </button>
+                    </div>
+                    <div className="asset-status">
+                      <span className={`badge ${asset.analysis_status}`}>{asset.analysis_status}</span>
+                      {asset.thumbnail_error && <small title={asset.thumbnail_error}>Thumbnail: {asset.thumbnail_error}</small>}
+                      {asset.processing_error && <small title={asset.processing_error}>{asset.processing_error}</small>}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+
+        <SyncPanel projectId={projectId} assets={assets} onResultChange={setProjectSync} onSyncComplete={() => advanceWithFlash(3)} onRoughCutQueued={(job) => { offlineRoughCutJobs.current.add(job.id); setExecutionJobs((current) => [job, ...current.filter((item) => item.id !== job.id)]); }} />
+          {activeStep === 2 && assets.length < 2 && <div className="step-empty"><strong>Add at least two sources to sync</strong><span>Go to Media and import the master audio plus one or more camera recordings.</span></div>}
+          {activeStep === 3 && !selectedAssetId && <div className="step-empty"><strong>Choose a source to review</strong><span>Go to Media and select an audio file for transcript, or a camera video for scene inspection.</span></div>}
+          {activeStep === 4 && !selectedPlanRevision && <div className="step-empty"><strong>No editing plan is ready</strong><span>Build and generate a plan in Transcript &amp; Plan, then approve it to prepare Premiere execution.</span></div>}
+          {activeStep === 5 && qualityReports.length === 0 && <div className="step-empty"><strong>No export to review yet</strong><span>Execute an approved plan in Premiere and export the sequence to create a quality review.</span></div>}
+
+          {selectedAssetId && (
+            <section className="transcript-panel analysis-panel audio-panel" id="analysis-step">
+              <header className="transcript-header">
+                <div>
+                  <p className="eyebrow">STEP 2A · AUDIO REVIEW</p>
+                  <h2>Transcript &amp; pause analysis</h2>
+                  <p className="section-help">
+                    Word-level transcripts and local silence intervals help the AI pick clean cuts and soundbites for{" "}
+                    <strong>{selectedAsset?.filename}</strong>.
+                  </p>
+                </div>
+                {transcriptConfigLabel(transcriptionConfig)}
+                <button
+                  type="button"
+                  onClick={() =>
+                    void (transcript?.status === "failed" && selectedTranscriptionJob
+                      ? retry(selectedTranscriptionJob.id)
+                      : startTranscription())
+                  }
+                  disabled={
+                    !transcriptionConfig?.configured ||
+                    transcript?.status === "processing" ||
+                    transcript?.status === "queued"
+                  }
+                >
+                  {transcript?.status === "completed"
+                    ? "Transcription complete"
+                    : transcript?.status === "processing" || transcript?.status === "queued"
+                      ? "Transcribing…"
+                      : transcript?.status === "failed"
+                        ? "Retry transcription"
+                        : "Create transcript"}
+                </button>
+              </header>
+
+              <label className="sync-master">Offline speaker diarization
+                <select value={diarizationMode} onChange={(event) => setDiarizationMode(event.target.value as "multi_track" | "single_track")}>
+                  <option value="multi_track">Separate mic tracks · RMS (no extra ML package)</option>
+                  <option value="single_track">One mixed track · optional pyannote.audio</option>
+                </select>
+              </label>
+
+              {!transcriptionConfig?.configured && <details className="quiet-details"><summary>Provider setup details</summary><p>For local transcription, set <code>OPENAI_TRANSCRIPTION_PROVIDER=faster-whisper</code> and install faster-whisper. Single-track diarization also needs optional pyannote.audio and <code>HF_TOKEN</code>.</p></details>}
+              {transcriptionConfig?.warning && <details className="quiet-details"><summary>Provider notice</summary><p>{transcriptionConfig.warning}</p></details>}
+
+              {transcript?.error && (
+                <p className="error" role="alert">
+                  {transcript.error}
+                </p>
+              )}
+
+              {transcript && (
+                <>
+                  <div className="scene-summary-strip">
+                    <div>
+                      <small>Status</small>
+                      <strong className={`inline-status ${transcript.status}`}>{transcript.status}</strong>
+                    </div>
+                    <div>
+                      <small>Provider / Model</small>
+                      <strong>
+                        {transcript.provider} · {transcript.model}
+                      </strong>
+                    </div>
+                    <div>
+                      <small>Segments / Words</small>
+                      <strong>
+                        {transcript.segments.length} / {transcript.words.length}
+                      </strong>
+                    </div>
+                    {transcript.language && (
+                      <div>
+                        <small>Language</small>
+                        <strong>{transcript.language}</strong>
+                      </div>
+                    )}
+                    {transcript.speakers.length > 0 && (
+                      <div>
+                        <small>Speakers</small>
+                        <strong>{transcript.speakers.join(", ")}</strong>
+                      </div>
+                    )}
+                  </div>
+
+                  <input
+                    className="transcript-search"
+                    type="search"
+                    placeholder="Search transcript text…"
+                    value={transcriptSearch}
+                    onChange={(event) => setTranscriptSearch(event.target.value)}
+                  />
+
+                  {transcript.text && transcript.segments.length === 0 && <p className="transcript-text">{transcript.text}</p>}
+
+                  <div className="transcript-segments">
+                    {transcript.segments
+                      .filter(
+                        (segment) =>
+                          !transcriptSearch || segment.text.toLocaleLowerCase().includes(transcriptSearch.toLocaleLowerCase())
+                      )
+                      .map((segment, index) => (
+                        <article className="transcript-segment" key={`${segment.start_seconds}-${index}`}>
+                          <time>
+                            {timecode(segment.start_seconds)} – {timecode(segment.end_seconds)}
+                          </time>
+                          <span className="speaker-tag">{segment.speaker_id ?? "Speaker"}</span>
+                          <span>{segment.text}</span>
+                          <button
+                            type="button"
+                            className={`tiny ${pinnedTranscript.some((item) => item.id === `${selectedAssetId}:${transcript.segments.indexOf(segment)}`) ? "accent-active" : "secondary"}`}
+                            onClick={() => togglePinTranscript({
+                              id: `${selectedAssetId}:${transcript.segments.indexOf(segment)}`,
+                              assetName: selectedAsset?.filename ?? "Media",
+                              startSeconds: segment.start_seconds,
+                              endSeconds: segment.end_seconds,
+                              speaker: segment.speaker_id,
+                              text: segment.text,
+                            })}
+                          >
+                            {pinnedTranscript.some((item) => item.id === `${selectedAssetId}:${transcript.segments.indexOf(segment)}`) ? "Selected for prompt ✓" : "+ Use in prompt"}
+                          </button>
+                        </article>
+                      ))}
+                  </div>
+
+                  {transcript.words.length > 0 && (
+                    <details className="word-timestamps">
+                      <summary>Word timestamps ({transcript.words.length})</summary>
+                      <div>
+                        {transcript.words
+                          .filter(
+                            (word) =>
+                              !transcriptSearch || word.text.toLocaleLowerCase().includes(transcriptSearch.toLocaleLowerCase())
+                          )
+                          .map((word, index) => (
+                            <span key={`${word.start_seconds}-${index}`}>
+                              <time>{timecode(word.start_seconds)}</time> {word.speaker_id && <b>{word.speaker_id} </b>}
+                              {word.text}
+                            </span>
+                          ))}
+                      </div>
+                    </details>
+                  )}
+
+                  <div className="pause-analysis">
+                    <h3>Detected pauses</h3>
+                    <p>Silence is measured locally with FFmpeg and is not automatically removed.</p>
+                    {transcript.audio_analysis?.silence_intervals?.length ? (
+                      <ul>
+                        {transcript.audio_analysis.silence_intervals.map((pause, index) => (
+                          <li key={`${pause.start_seconds}-${index}`}>
+                            <time>
+                              {timecode(pause.start_seconds)} – {timecode(pause.end_seconds)}
+                            </time>{" "}
+                            · {pause.duration_seconds.toFixed(2)}s pause
+                            {pause.previous_word_index !== null && pause.next_word_index !== null
+                              ? ` · between words ${pause.previous_word_index + 1} and ${pause.next_word_index + 1}`
+                              : ""}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p>No pauses above the detection threshold were found.</p>
+                    )}
+                    {transcript.audio_analysis?.speech_candidates?.length > 0 && (
+                      <details>
+                        <summary>Non-silent interval candidates ({transcript.audio_analysis.speech_candidates.length})</summary>
+                        <ul>
+                          {transcript.audio_analysis.speech_candidates.map((interval, index) => (
+                            <li key={`${interval.start_seconds}-${index}`}>
+                              {timecode(interval.start_seconds)} – {timecode(interval.end_seconds)} ·{" "}
+                              {interval.duration_seconds.toFixed(2)}s · {interval.word_indexes.length} timestamped words
+                            </li>
+                          ))}
+                        </ul>
+                      </details>
+                    )}
+                  </div>
+                </>
+              )}
+            </section>
+          )}
+
+          {selectedAssetId && selectedAsset?.media_kind === "video" && (
+            <SceneDescriptions
+              selectedAsset={selectedAsset}
+              visualConfig={visualConfig}
+              visualAnalysis={visualAnalysis}
+              visualJob={selectedVisualJob}
+              hasKeyframes={Boolean(selectedHasKeyframes)}
+              visualFrames={visualFrames}
+              visualSearch={visualSearch}
+              onVisualSearchChange={setVisualSearch}
+              visualSearchResults={visualSearchResults}
+              onSelectAsset={selectAsset}
+              onStartAnalysis={startVisualAnalysis}
+              onRetryJob={retry}
+              pinnedSceneIds={pinnedSceneIds}
+              onTogglePinScene={togglePinScene}
+            />
+          )}
+
+          <section className="transcript-panel editing-workspace" id="plan-step">
+            <header className="transcript-header">
+              <div>
+                <p className="eyebrow">STEP 3 · GUIDED PROMPT BUILDER &amp; EDITING PLAN</p>
+                <h2>Design Your Edit</h2>
+                <p className="section-help">
+                  Use the step-by-step builder to pick your video type, pacing, edit options, and pinned scenes — it builds a comprehensive AI prompt you can copy or run directly.
+                </p>
+              </div>
+              <span className={`transcription-config-badge ${editingPlanConfig?.configured ? "configured" : "missing"}`}>
+                {canGeneratePlan ? `${editingPlanConfig?.provider} · ${editingPlanConfig?.model}` : "Requires API Credits"}
+              </span>
+            </header>
+
+            <UsageSummary projectId={projectId} jobs={jobs} assets={assets} />
+
+            <EditingPromptBuilder
+              editingPlanConfig={editingPlanConfig}
+              assets={assets}
+              selectedAsset={selectedAsset}
+              selectedMediaOnly={selectedMediaOnly}
+              onSelectedMediaOnlyChange={setSelectedMediaOnly}
+              editingInstruction={editingInstruction}
+              onEditingInstructionChange={setEditingInstruction}
+              onGeneratePlan={() => void generateEditingPlan()}
+              generationBusy={planGenerationBusy}
+              generationFeedback={planGenerationFeedback}
+              hasGenerationContext={hasGenerationContext}
+              pinnedScenes={pinnedScenes}
+              pinnedTranscript={pinnedTranscript}
+              onRemovePinnedScene={(id) => setPinnedScenes((current) => current.filter((item) => item.id !== id))}
+              onClearPinnedScenes={() => setPinnedScenes([])}
+              onRemovePinnedTranscript={(id) => setPinnedTranscript((current) => current.filter((item) => item.id !== id))}
+              onClearPinnedTranscript={() => setPinnedTranscript([])}
+            />
+
+            <PlanReviewPanel
+              editingRequests={editingRequests}
+              selectedEditingRequestId={selectedEditingRequestId}
+              onSelectEditingRequest={(id) => {
+                setSelectedEditingRequestId(id);
+                setViewRevisionId("");
+                setCompareRevisionId("");
+              }}
+              selectedEditingRequest={selectedEditingRequest}
+              selectedPlanRevision={selectedPlanRevision}
+              latestPlanRevision={latestPlanRevision}
+              viewRevisionId={viewRevisionId}
+              onViewRevision={(id) => setViewRevisionId(id)}
+              compareRevisionId={compareRevisionId}
+              onCompareRevision={(id) => setCompareRevisionId(id)}
+              compareRevision={compareRevision}
+              assets={assets}
+              engine={engine}
+              premiereProjectLink={premiereProjectLink}
+              executionJobs={executionJobs}
+              qualityReports={qualityReports}
+              qualityRevisionText={qualityRevisionText}
+              onQualityRevisionTextChange={(reportId, value) =>
+                setQualityRevisionText((current) => ({ ...current, [reportId]: value }))
+              }
+              qualityIssueSelection={qualityIssueSelection}
+              onToggleQualityIssue={(reportId, key, checked) =>
+                setQualityIssueSelection((current) => ({
+                  ...current,
+                  [reportId]: checked
+                    ? [...(current[reportId] ?? []), key]
+                    : (current[reportId] ?? []).filter((item) => item !== key),
+                }))
+              }
+              revisionInstruction={revisionInstruction}
+              onRevisionInstructionChange={setRevisionInstruction}
+              onReviseEditingPlan={() => void reviseEditingPlan()}
+              editingPlanConfig={editingPlanConfig}
+              onApprovePlan={(revisionId) => void approvePlan(revisionId)}
+              onLinkPremiereProject={() => void linkPremiereProject()}
+              onExecutePlan={(revisionId) => void executePlan(revisionId)}
+              executionError={step4Error}
+              executionBusy={executionBusy}
+              executionSummary={executionSummary}
+              onClearExecutionHistory={() => void clearExecutionHistory()}
+              clearingHistory={clearingExecutionHistory}
+              historyFeedback={executionHistoryFeedback}
+              syncResult={projectSync}
+              targetSequenceId={targetSequenceId}
+              onTargetSequenceChange={setTargetSequenceId}
+              forceRePlace={forceRePlace}
+              onForceRePlaceChange={setForceRePlace}
+              onCancelExecution={(jobId) => void cancelExecution(jobId)}
+              onReviewExport={(reportId) => void reviewExport(reportId)}
+              onApproveQuality={(reportId) => void approveQuality(reportId)}
+              onDeliverQuality={(reportId) => void deliverQuality(reportId)}
+              onRequestQualityRevision={(report) => void requestQualityRevision(report)}
+            />
+          </section>
+        </section>
+
+        <p className="note">
+          Scene detection, pause detection, and frame extraction run locally with FFmpeg. Transcription sends extracted audio and visual analysis sends selected keyframes only to the configured provider. Original media files stay untouched in their source locations.
+        </p>
+        <footer className="studio-actionbar">
+          <div className="preflight-mini" aria-label="Pre-flight status">
+            {[["CEP", engine.connected], ["Project", Boolean(engine.project_guid && premiereProjectLink?.premiere_project_guid === engine.project_guid)], ["Sequence", Boolean(engine.active_sequence_id)], ["Authorized", Boolean(engine.authorized_media_paths?.length)], ["Sync", Boolean(projectSync)]].map(([label, ready]) => <span key={String(label)} className={`mini-status ${ready ? "ready" : "pending"}`}><i />{label as string}</span>)}
+          </div>
+          <button type="button" className="secondary" onClick={() => setActiveStep((step) => Math.max(1, step - 1) as 1 | 2 | 3 | 4 | 5)} disabled={activeStep === 1}>Previous</button>
+          <button type="button" className="studio-primary" onClick={goToNextStep} disabled={activeStep === 5 || nextBuffered}>
+            {nextBuffered ? "Next…" : "Next"}
+          </button>
+          <span className="studio-inline-status" role="status">{stepSuccess ? "Step Completed" : activeStep === 1 ? `${assets.length} media items in project` : activeStep === 2 ? (projectSync ? "Sync analysis ready" : "Choose a master and analyze sync") : activeStep === 3 ? (selectedAsset ? `Reviewing ${selectedAsset.filename}` : "Select a source in Media to inspect transcript or scenes") : activeStep === 4 ? (selectedPlanRevision ? `Plan ${selectedPlanRevision.status}` : "Approve a plan to send it to Premiere") : `${qualityReports.length} export reviews`}</span>
+        </footer>
       </section>
-    </section>
-    <p className="note">Scene detection, pause detection, and frame extraction run locally with FFmpeg. Transcription sends extracted audio and visual analysis sends selected keyframes only to the configured provider. Source files remain in their original locations.</p>
-  </section></main>;
+    </main>
+  );
 }
 
-function transcriptConfigLabel(config:TranscriptionConfig|null){return <span className={`transcription-config-badge ${config?.configured?"configured":"missing"}`}>{config?.configured?`${config.provider} · ${config.model}`:"API key required"}</span>;}
+function transcriptConfigLabel(config: TranscriptionConfig | null) {
+  return (
+    <span className={`transcription-config-badge ${config?.configured ? "configured" : "missing"}`}>
+      {config?.configured ? `${config.provider} · ${config.model}` : "Provider Not Configured"}
+    </span>
+  );
+}

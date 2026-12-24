@@ -3,6 +3,7 @@ import type { BackendStatus, EditingEngineStatus } from "../shared/types";
 
 export type ElectronApi = {
   getBackendStatus: () => Promise<BackendStatus>;
+  controlWindow: (action: "minimize" | "toggle-maximize" | "close") => Promise<void>;
   getEditingEngineStatus: () => Promise<EditingEngineStatus>;
   selectMedia: (mode: "files" | "folder") => Promise<string[]>;
   mediaRequest: <T>(route: string, method?: string, body?: unknown, timeoutMs?: number) => Promise<T>;
@@ -14,6 +15,7 @@ export type ElectronApi = {
 
 const api: ElectronApi = {
   getBackendStatus: () => ipcRenderer.invoke("backend:get-status"),
+  controlWindow: action => ipcRenderer.invoke("window:control", action),
   getEditingEngineStatus: () => ipcRenderer.invoke("editing-engine:get-status"),
   selectMedia: mode => ipcRenderer.invoke("media:select", mode),
   mediaRequest: (route, method = "GET", body, timeoutMs) => ipcRenderer.invoke("media:request", route, method, body, timeoutMs),

@@ -145,3 +145,38 @@ def test_backend_restart_fails_active_uxp_operations_without_requeueing() -> Non
     assert recovered.get_execution_job(job["id"])["operations"][0]["status"] == "failed"
     assert recovered.get_engine_command(command["id"])["status"] == "failed"
     assert recovered.claim_engine_command() is None
+
+
+def test_cep_plugin_heartbeat_and_command_contract() -> None:
+    heartbeat = client.post(
+        "/editing-engine/plugin/heartbeat",
+        json={
+            "plugin_id": "com.aivideoautomation.premiere.cep",
+            "instance_id": "cep-test-session",
+            "plugin_version": "0.1.0",
+            "host_version": "23.2.0",
+            "bridge_type": "premiere_cep",
+            "capabilities": ["project_info", "sequence_list"],
+        },
+    )
+    assert heartbeat.status_code == 200
+    assert heartbeat.json()["engine"] == "premiere_cep"
+    status = client.get("/editing-engine/status").json()
+    assert status["connected"] is True
+    assert status["engine"] == "premiere_cep"
+    assert "CEP" in status["message"]
+
+    queued = client.post("/editing-engine/commands", json={"operation": "sequence_list", "parameters": {}})
+    assert queued.status_code == 200
+    command_id = queued.json()["id"]
+
+    claimed = client.get("/editing-engine/plugin/commands/next").json()
+    assert claimed["id"] == command_id
+    assert claimed["status"] == "running"
+
+    done = client.post(
+        f"/editing-engine/commands/{command_id}/result",
+        json={"success": True, "message": "Sequences listed.", "result": {"sequences": []}},
+    )
+    assert done.status_code == 200
+    assert done.json()["status"] == "succeeded"

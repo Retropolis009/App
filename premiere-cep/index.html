@@ -1,0 +1,79 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="stylesheet" href="panel.css">
+  <title>ThePodProduction - AI Video Automation (CEP)</title>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <p class="eyebrow">EXECUTION BRIDGE · CEP 11</p>
+        <h1>AI Video Automation (CEP)</h1>
+        <p class="muted">Connected to ThePodProduction desktop app</p>
+      </div>
+      <span id="badge" class="badge">Disconnected</span>
+    </header>
+
+    <label for="backend">Local backend</label>
+    <input id="backend" type="url" value="http://127.0.0.1:8008" spellcheck="false">
+    <div class="actions">
+      <button id="connect">Connect</button>
+      <button id="refresh" class="secondary">Refresh Premiere status</button>
+    </div>
+
+    <button id="import-media" class="secondary full">Select and import media into active project</button>
+    <button id="sequence-preset" class="secondary full">Choose sequence preset (.sqpreset)</button>
+    <p id="sequence-preset-status" class="muted">Sequence preset not selected; sequence creation is blocked.</p>
+
+    <button id="export-preset" class="secondary full">Choose Premiere export preset (.epr)</button>
+    <p id="export-preset-status" class="muted">Export preset not selected.</p>
+
+    <button id="export-file" class="secondary full">Choose export output file</button>
+    <p id="export-file-status" class="muted">Output file not selected.</p>
+
+    <section>
+      <h2>Active project</h2>
+      <p id="project">Checking Premiere…</p>
+    </section>
+
+    <section>
+      <h2>Authorized / imported media</h2>
+      <ul id="authorized-media"><li class="muted">No files authorized yet.</li></ul>
+    </section>
+
+    <section>
+      <h2>Available sequences</h2>
+      <ul id="sequences"><li>Checking Premiere…</li></ul>
+      <details open>
+        <summary>Raw ExtendScript sequence status</summary>
+        <pre id="sequence-debug">Waiting for Premiere status...</pre>
+      </details>
+    </section>
+
+    <section>
+      <h2>Reported capabilities</h2>
+      <ul id="capabilities"></ul>
+    </section>
+
+    <section>
+      <h2>Current execution</h2>
+      <p id="job">No command running.</p>
+      <p id="operation" class="muted">—</p>
+    </section>
+
+    <section>
+      <h2>Recent errors</h2>
+      <ul id="errors"><li class="muted">None</li></ul>
+      <button id="clear-media" class="secondary tiny">Clear authorized media list</button>
+    </section>
+
+    <p class="footnote">CEP panel targeting Premiere Pro 2023+ (CSXS 11). Commands only run after the desktop application submits them. Existing sequences are never modified by this panel. <code>premiere-uxp/</code> remains isolated for Premiere 25.6+.</p>
+  </main>
+
+  <script src="lib/CSInterface.js"></script>
+  <script src="main.js"></script>
+</body>
+</html>

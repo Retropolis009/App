@@ -1,10 +1,13 @@
 from pathlib import Path
+import math
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from app.media.probe import tool_status
+from app.media.editing_plan_provider import EditingPlanError, OpenAIEditingPlanProvider
 from app.media.service import database, media_service
+from app.media.sync import analyze_sync
 
 router = APIRouter(prefix="/media", tags=["media"])
 
@@ -12,6 +15,8 @@ class ProjectRequest(BaseModel): name: str = Field(min_length=1, max_length=120)
 class ImportRequest(BaseModel): paths: list[str] = Field(min_length=1, max_length=500)
 class EditingPlanRequest(BaseModel): instruction: str = Field(min_length=5, max_length=12000); asset_ids: list[str] | None = Field(default=None, max_length=200)
 class EditingPlanRevisionRequest(BaseModel): instruction: str = Field(min_length=3, max_length=4000)
+class SyncRequest(BaseModel): asset_ids: list[str] = Field(min_length=2, max_length=100); master_asset_id: str | None = None; max_search_seconds: float = Field(default=90, ge=5, le=600)
+class SyncOverrideRequest(BaseModel): asset_id: str; offset_seconds: float = Field(ge=-86400, le=86400)
 
 def _with_transcript_evidence(request: dict):
     for revision in request.get("revisions", []):
@@ -72,6 +77,63 @@ def assets(project_id: str):
     if not database.get_project(project_id): raise HTTPException(404, "Project not found.")
     return database.list_media(project_id)
 
+@router.delete("/projects/{project_id}/assets/{asset_id}")
+def remove_project_asset(project_id: str, asset_id: str):
+    if not database.get_project(project_id): raise HTTPException(404, "Project not found.")
+    try:
+        if not database.remove_project_asset(project_id, asset_id): raise HTTPException(404, "Media was not found in this project.")
+    except RuntimeError as error:
+        raise HTTPException(409, str(error)) from error
+    return {"removed": True, "asset_id": asset_id, "source_file_preserved": True}
+
+@router.get("/projects/{project_id}/sync")
+def project_sync(project_id: str):
+    if not database.get_project(project_id): raise HTTPException(404, "Project not found.")
+    return media_service.get_sync(project_id)
+
+@router.get("/projects/{project_id}/usage")
+def project_usage(project_id: str):
+    if not database.get_project(project_id): raise HTTPException(404, "Project not found.")
+    return media_service.usage_summary(project_id)
+
+@router.post("/projects/{project_id}/sync")
+def sync_project(project_id: str, body: SyncRequest):
+    if not database.get_project(project_id): raise HTTPException(404, "Project not found.")
+    assets = database.list_media(project_id)
+    by_id = {asset["id"]: asset for asset in assets}
+    if any(asset_id not in by_id for asset_id in body.asset_ids): raise HTTPException(422, "All sync assets must belong to this project.")
+    selected = [by_id[asset_id] for asset_id in dict.fromkeys(body.asset_ids)]
+    try:
+        master_id = body.master_asset_id
+        if master_id is None:
+            # Deterministic automatic choice: prefer an audio-only recorder, then longest 48 kHz source.
+            from app.media.sync import _probe
+            candidates = []
+            for asset in selected:
+                meta = _probe(Path(asset["original_path"]))
+                if meta.get("has_audio"):
+                    candidates.append((asset["media_kind"] != "audio", meta.get("audio_sample_rate_hz") != 48000, -float(meta.get("duration") or 0), asset["id"]))
+            if not candidates: raise HTTPException(422, "No sync source contains audio.")
+            master_id = min(candidates)[-1]
+        result = analyze_sync(selected, master_id, max_search_seconds=body.max_search_seconds)
+        media_service.save_sync(project_id, result)
+        return result
+    except (ValueError, RuntimeError, ModuleNotFoundError) as error:
+        raise HTTPException(422, str(error)) from error
+
+@router.post("/projects/{project_id}/sync/override")
+def override_sync(project_id: str, body: SyncOverrideRequest):
+    if not database.get_project(project_id): raise HTTPException(404, "Project not found.")
+    if not database.project_has_asset(project_id, body.asset_id): raise HTTPException(404, "Sync asset was not found in this project.")
+    result = media_service.get_sync(project_id)
+    if not result: raise HTTPException(409, "Run sync analysis before adding an offset override.")
+    clip = next((item for item in result["clips"] if item["asset_id"] == body.asset_id), None)
+    if clip is None: raise HTTPException(404, "Asset is not part of the saved sync analysis.")
+    fps = clip.get("average_fps") or clip.get("nominal_fps") or 0
+    clip.update({"offset_seconds": body.offset_seconds, "offset_ms": body.offset_seconds * 1000, "offset_frames": body.offset_seconds * fps, "confidence": 1.0, "manual_review_required": False, "manual_override": True})
+    media_service.save_sync(project_id, result)
+    return result
+
 @router.get("/projects/{project_id}/assets/{asset_id}/transcript")
 def transcript(project_id: str, asset_id: str):
     if not database.get_project(project_id) or not database.project_has_asset(project_id, asset_id):
@@ -104,11 +166,19 @@ def editing_requests(project_id: str):
 @router.post("/projects/{project_id}/editing-requests")
 def create_editing_request(project_id: str, body: EditingPlanRequest):
     try:
+        if not OpenAIEditingPlanProvider().configured:
+            raise HTTPException(400, "No OpenAI API key is configured. Set OPENAI_API_KEY and restart, or use Build & conform rough cut for offline editing.")
         result = media_service.create_editing_request(project_id, body.instruction, body.asset_ids)
         result["request"] = _with_transcript_evidence(result["request"])
         return result
+    except HTTPException:
+        raise
+    except EditingPlanError as e:
+        message = str(e)
+        status = 402 if any(token in message.casefold() for token in ("credit", "quota", "billing", "usage limit", "insufficient_quota")) else 400
+        raise HTTPException(status, message) from e
     except ValueError as e:
-        raise HTTPException(422, str(e)) from e
+        raise HTTPException(400, str(e)) from e
 
 @router.get("/projects/{project_id}/editing-requests/{request_id}")
 def editing_request_detail(project_id: str, request_id: str):
@@ -131,9 +201,9 @@ def approve_editing_plan(project_id: str, request_id: str, revision_id: str):
         raise HTTPException(409, str(e)) from e
 
 @router.post("/projects/{project_id}/assets/{asset_id}/transcribe")
-def start_transcription(project_id: str, asset_id: str):
+def start_transcription(project_id: str, asset_id: str, mode: str = Query(default="multi_track", pattern="^(multi_track|single_track)$")):
     try:
-        return media_service.start_transcription(project_id, asset_id)
+        return media_service.start_transcription(project_id, asset_id, mode)
     except ValueError as e:
         raise HTTPException(422, str(e)) from e
 
@@ -144,6 +214,15 @@ def import_media(project_id: str, body: ImportRequest):
 
 @router.get("/projects/{project_id}/jobs")
 def jobs(project_id: str): return database.list_jobs(project_id)
+
+@router.delete("/projects/{project_id}/jobs/{job_id}")
+def remove_finished_job(project_id: str, job_id: str):
+    if not database.get_project(project_id): raise HTTPException(404, "Project not found.")
+    job = database.get_job(job_id)
+    if not job or job.get("project_id") != project_id: raise HTTPException(404, "Job was not found in this project.")
+    if job["status"] not in {"failed", "partial", "succeeded", "completed", "cancelled"}: raise HTTPException(409, "Only finished jobs can be removed.")
+    if not database.delete_terminal_job(project_id, job_id): raise HTTPException(409, "This job changed state and can no longer be removed.")
+    return {"removed": True, "job_id": job_id, "media_preserved": True}
 
 @router.post("/jobs/{job_id}/retry")
 def retry(job_id: str):

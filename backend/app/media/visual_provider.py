@@ -9,6 +9,10 @@ from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from app.config import load_local_env
+
+load_local_env()
+
 
 class VisualAnalysisProvider(Protocol):
     name: str
@@ -27,7 +31,11 @@ class OpenAIVisualProvider:
     def __init__(self, api_key: str | None = None, model: str | None = None, timeout: int = 180):
         self.api_key = api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")
         self.model = model or os.getenv("OPENAI_VISION_MODEL", "gpt-5.4-mini")
+        self.detail = os.getenv("OPENAI_VISION_DETAIL", "low").strip().lower()
+        if self.detail not in {"low", "high", "auto"}:
+            self.detail = "low"
         self.timeout = timeout
+        self.last_usage: dict[str, int] = {}
 
     @property
     def configured(self) -> bool:
@@ -35,7 +43,7 @@ class OpenAIVisualProvider:
 
     def analyze_frame(self, path: Path, timestamp_seconds: float) -> dict[str, Any]:
         if not self.configured:
-            raise VisualAnalysisError("Visual analysis is not configured. Set OPENAI_API_KEY in the environment and restart the desktop app.")
+            raise VisualAnalysisError("Visual analysis is not configured. Set OPENAI_API_KEY in Windows environment variables or the project .env file, then restart the desktop app.")
         if not path.is_file():
             raise VisualAnalysisError(f"Selected frame is missing: {path.name}")
         encoded = base64.b64encode(path.read_bytes()).decode("ascii")
@@ -49,7 +57,7 @@ class OpenAIVisualProvider:
                     "Describe subjects, objects, visible action, setting, framing, notable visual details, "
                     "and possible editing usefulness. Use a 0-1 confidence estimate for visual clarity."
                 )},
-                {"type": "input_image", "detail": "high", "image_url": f"data:image/jpeg;base64,{encoded}"},
+                {"type": "input_image", "detail": self.detail, "image_url": f"data:image/jpeg;base64,{encoded}"},
             ]}],
             "text": {"format": {"type": "json_schema", "name": "frame_analysis", "strict": True, "schema": {
                 "type": "object", "additionalProperties": False,
@@ -72,6 +80,8 @@ class OpenAIVisualProvider:
             try:
                 with urlopen(request, timeout=self.timeout) as response:
                     payload = json.loads(response.read().decode("utf-8"))
+                usage = payload.get("usage", {})
+                self.last_usage = {key: int(usage.get(key, 0) or 0) for key in ("input_tokens", "output_tokens", "total_tokens")}
                 output = "\n".join(block.get("text", "") for item in payload.get("output", []) for block in item.get("content", []) if block.get("type") == "output_text")
                 result = json.loads(output)
                 if not isinstance(result, dict) or not isinstance(result.get("description"), str):

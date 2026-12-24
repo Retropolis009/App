@@ -8,17 +8,25 @@ let mainWindow: BrowserWindow | null = null;
 
 function createWindow(): void {
   mainWindow = new BrowserWindow({
-    width: 1100,
-    height: 720,
+    width: 1440,
+    height: 960,
     minWidth: 800,
     minHeight: 600,
-    title: "AI Video Automation",
+    frame: false,
+    titleBarStyle: "hidden",
+    show: false,
+    title: "ThePodProduction",
     webPreferences: {
       preload: path.join(__dirname, "..", "preload", "index.js"),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
     },
+  });
+
+  mainWindow.once("ready-to-show", () => {
+    mainWindow?.maximize();
+    mainWindow?.show();
   });
 
   const devServerUrl = process.env.VITE_DEV_SERVER_URL;
@@ -36,6 +44,12 @@ function createWindow(): void {
 }
 
 ipcMain.handle("backend:get-status", () => getBackendStatus());
+ipcMain.handle("window:control", (_event, action: "minimize" | "toggle-maximize" | "close") => {
+  if (!mainWindow) return;
+  if (action === "minimize") mainWindow.minimize();
+  else if (action === "toggle-maximize") mainWindow.isMaximized() ? mainWindow.unmaximize() : mainWindow.maximize();
+  else mainWindow.close();
+});
 ipcMain.handle("editing-engine:get-status", () => getEditingEngineStatus());
 ipcMain.handle("media:select", async (_event, mode: "files" | "folder") => {
   const result = await dialog.showOpenDialog({ properties: mode === "folder" ? ["openDirectory"] : ["openFile", "multiSelections"], filters: [{ name: "Media", extensions: ["mp4", "mov", "mxf", "avi", "m4v", "mkv", "webm", "wav", "mp3", "m4a", "aac", "flac", "ogg", "wma", "aiff"] }] });

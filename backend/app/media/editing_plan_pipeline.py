@@ -1,5 +1,6 @@
 """Context retrieval, reference-safe validation, and plan generation orchestration."""
 
+import json
 import math
 import os
 import re
@@ -47,6 +48,9 @@ def build_media_context(db: Database, project_id: str, asset_ids: list[str], req
     if invalid_ids:
         raise ValueError("One or more selected media files do not belong to this project.")
     selected_assets = [linked_by_id[asset_id] for asset_id in asset_ids]
+    sync_path = db.data_dir / "sync" / f"{project_id}.json"
+    sync_result = json.loads(sync_path.read_text(encoding="utf-8")) if sync_path.is_file() else None
+    sync_by_id = {item.get("asset_id"): item for item in (sync_result or {}).get("clips", [])}
     video_assets = [asset for asset in selected_assets if asset["media_kind"] == "video"]
     if not video_assets:
         raise ValueError("Editing plans require at least one video source.")
@@ -66,6 +70,10 @@ def build_media_context(db: Database, project_id: str, asset_ids: list[str], req
             "duration_seconds": metadata.get("duration"), "width": metadata.get("width"), "height": metadata.get("height"),
             "frame_rate": metadata.get("frame_rate"), "video_codec": metadata.get("video_codec"),
             "audio_codec": metadata.get("audio_codec"), "audio_channels": metadata.get("audio_channels"),
+            "master_timeline_offset_seconds": sync_by_id.get(asset["id"], {}).get("offset_seconds"),
+            "sync_confidence": sync_by_id.get(asset["id"], {}).get("confidence"),
+            "sync_manual_override": sync_by_id.get(asset["id"], {}).get("manual_override", False),
+            "sync_manual_review_required": sync_by_id.get(asset["id"], {}).get("manual_review_required", True),
         })
         transcript = db.get_transcript(project_id, asset["id"])
         usable_transcript = transcript if transcript and transcript.get("status") == "completed" else None
@@ -77,7 +85,8 @@ def build_media_context(db: Database, project_id: str, asset_ids: list[str], req
             ref_kind = "word"
         for index, segment in enumerate(records):
             ref_id = f"transcript:{asset['id']}:{ref_kind}:{index}"
-            indexed = {"ref_id": ref_id, "asset_id": asset["id"], "index": index, "start_seconds": segment.get("start_seconds", 0), "end_seconds": segment.get("end_seconds", 0), "text": str(segment.get("text", segment.get("word", ""))).strip(), "speaker_id": segment.get("speaker_id")}
+            offset = sync_by_id.get(asset["id"], {}).get("offset_seconds") or 0.0
+            indexed = {"ref_id": ref_id, "asset_id": asset["id"], "index": index, "start_seconds": segment.get("start_seconds", 0), "end_seconds": segment.get("end_seconds", 0), "master_timeline_start_seconds": float(segment.get("start_seconds", 0)) + offset, "master_timeline_end_seconds": float(segment.get("end_seconds", 0)) + offset, "text": str(segment.get("text", segment.get("word", ""))).strip(), "speaker_id": segment.get("speaker_id")}
             transcript_index[ref_id] = indexed
             if indexed["text"]:
                 transcript_entries.append((_score(indexed["text"], terms), asset["id"], indexed))
@@ -87,6 +96,9 @@ def build_media_context(db: Database, project_id: str, asset_ids: list[str], req
             ref_id = f"visual:{asset['id']}:{scene.get('scene_index')}"
             indexed = {key: value for key, value in scene.items() if key != "frame_path"}
             indexed.update({"ref_id": ref_id, "asset_id": asset["id"]})
+            offset = sync_by_id.get(asset["id"], {}).get("offset_seconds") or 0.0
+            indexed["master_timeline_start_seconds"] = float(scene.get("start_seconds", 0)) + offset
+            indexed["master_timeline_end_seconds"] = float(scene.get("end_seconds", 0)) + offset
             visual_index[ref_id] = indexed
             searchable = " ".join([scene.get("description", ""), scene.get("framing", ""), scene.get("spoken_text", ""), *scene.get("subjects", []), *scene.get("objects", []), *scene.get("actions", []), *scene.get("visual_events", [])])
             visual_entries.append((_score(searchable, terms), asset["id"], indexed))
@@ -95,7 +107,7 @@ def build_media_context(db: Database, project_id: str, asset_ids: list[str], req
         provider_assets[-1]["visual_status"] = visual.get("status") if visual else "unavailable"
 
     if not transcript_entries and not visual_entries:
-        raise ValueError("Complete transcription or visual analysis on selected footage before generating a content-based plan.")
+        raise ValueError("No completed transcript or visual analysis is available for the selected footage. In Step 2, click Create transcript or Analyze scenes, wait for it to finish, then retry Generate editing plan.")
 
     # Keep the highest lexical matches while preserving asset coverage and source-time traceability.
     transcript_by_asset: dict[str, list[tuple[int, str, dict[str, Any]]]] = {}
@@ -134,7 +146,7 @@ def build_media_context(db: Database, project_id: str, asset_ids: list[str], req
         "source_media": provider_assets,
         "retrieved_transcript_segments": chosen_transcripts,
         "retrieved_visual_scenes": chosen_visuals,
-        "context_note": "Silence intervals are observational only. Transcript and visual records are source references; do not invent missing content. Frame references are local identifiers and source videos are not transmitted.",
+        "context_note": "Silence intervals are observational only. Transcript and visual records are source references; do not invent missing content. Frame references are local identifiers and source videos are not transmitted. Per-asset master_timeline_offset_seconds maps source-local time to the saved master clock only when sync_manual_review_required is false (or it was manually overridden); ignore uncertain offsets for alignment. Keep every source in/out timestamp in that asset's local media clock because Premiere trims the original source. Never claim low-confidence clips are synchronized.",
     }, reference_index
 
 

@@ -1,0 +1,142 @@
+:root {
+  font-family: Arial, sans-serif;
+  color: #e8eaf0;
+  background: #1d2028;
+  font-size: 13px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+}
+
+main {
+  padding: 16px;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.eyebrow {
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  color: #9ba4b5;
+  margin: 0 0 5px;
+}
+
+h1 {
+  font-size: 17px;
+  margin: 0;
+}
+
+h2 {
+  font-size: 13px;
+  margin: 0 0 8px;
+}
+
+section {
+  border-top: 1px solid #353a45;
+  padding: 12px 0;
+}
+
+p {
+  margin: 5px 0;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.badge {
+  border-radius: 12px;
+  padding: 5px 9px;
+  background: #473c24;
+  color: #f3d38a;
+  white-space: nowrap;
+}
+
+.badge.connected {
+  background: #1f4437;
+  color: #95e0ba;
+}
+
+label {
+  display: block;
+  color: #b8bfcc;
+  margin: 9px 0 5px;
+}
+
+input {
+  width: 100%;
+  background: #14171d;
+  color: #e8eaf0;
+  border: 1px solid #48505d;
+  border-radius: 5px;
+  padding: 8px;
+}
+
+.actions {
+  display: flex;
+  gap: 8px;
+  margin: 10px 0 14px;
+}
+
+button {
+  background: #7c68e8;
+  color: #ffffff;
+  border: 0;
+  border-radius: 5px;
+  padding: 8px 12px;
+  cursor: pointer;
+}
+
+button.secondary {
+  background: #343a46;
+  color: #e8eaf0;
+}
+
+button.full {
+  width: 100%;
+  margin-bottom: 10px;
+}
+
+button.tiny {
+  margin-top: 8px;
+  padding: 5px 9px;
+  font-size: 11px;
+}
+
+ul {
+  padding-left: 18px;
+  margin: 6px 0;
+}
+
+li {
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+
+.muted,
+.footnote {
+  color: #9ba4b5;
+}
+
+.footnote {
+  font-size: 11px;
+  border-top: 1px solid #353a45;
+  padding-top: 12px;
+}
+
+code {
+  background: #14171d;
+  padding: 1px 4px;
+  border-radius: 3px;
+}
+li.active-sequence { color: #8be0b5; font-weight: 700; }
+pre#sequence-debug { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto; padding: 8px; border-radius: 6px; background: #0b1018; color: #9eb7d2; font-size: 11px; }
