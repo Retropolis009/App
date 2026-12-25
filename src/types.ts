@@ -44,11 +44,13 @@ export type ToolState = {
 export type TranscriptionConfig = {
   provider: string;
   model: string;
+  task?: "transcribe" | "translate";
   configured: boolean;
   word_timestamps: boolean;
   configuration_help: string | null;
   deprecated?: boolean;
   warning?: string | null;
+  diarization?: { package_installed: boolean; token_configured: boolean; configured: boolean; setup_note: string | null };
 };
 
 export type Transcript = {
@@ -285,6 +287,8 @@ export type EditingRequest = {
   source_asset_ids: string[];
   status: string;
   revisions: PlanRevision[];
+  created_at?: string;
+  updated_at?: string;
 };
 
 export type PinnedSceneNote = {

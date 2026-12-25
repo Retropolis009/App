@@ -1,0 +1,23 @@
+{
+  "name": "thepodproduction-remotion-reels",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Optional local animated overlay renderer for ThePodProduction reels",
+  "scripts": {
+    "render": "remotion render src/index.tsx ReelOverlay",
+    "studio": "remotion studio src/index.tsx",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.551",
+    "@remotion/renderer": "4.0.551",
+    "remotion": "4.0.551",
+    "react": "19.1.1",
+    "react-dom": "19.1.1"
+  },
+  "devDependencies": {
+    "@types/react": "19.1.12",
+    "@types/react-dom": "19.1.9",
+    "typescript": "5.9.2"
+  }
+}

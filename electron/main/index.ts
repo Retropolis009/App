@@ -55,6 +55,15 @@ ipcMain.handle("media:select", async (_event, mode: "files" | "folder") => {
   const result = await dialog.showOpenDialog({ properties: mode === "folder" ? ["openDirectory"] : ["openFile", "multiSelections"], filters: [{ name: "Media", extensions: ["mp4", "mov", "mxf", "avi", "m4v", "mkv", "webm", "wav", "mp3", "m4a", "aac", "flac", "ogg", "wma", "aiff"] }] });
   return result.canceled ? [] : result.filePaths;
 });
+ipcMain.handle("render:select-path", async (_event, kind: "audio" | "music-folder" | "lut" | "logo" | "video") => {
+  if (kind === "music-folder") {
+    const result = await dialog.showOpenDialog({ properties: ["openDirectory"] });
+    return result.canceled ? "" : result.filePaths[0] ?? "";
+  }
+  const extensions = kind === "audio" ? ["mp3", "wav", "m4a", "aac", "flac", "ogg", "wma", "aiff"] : kind === "lut" ? ["cube"] : kind === "logo" ? ["png"] : ["mp4", "mov", "mxf", "avi", "m4v", "mkv", "webm"];
+  const result = await dialog.showOpenDialog({ properties: ["openFile"], filters: [{ name: kind === "lut" ? "Color LUT" : kind === "logo" ? "PNG Logo" : kind === "audio" ? "Audio" : "Video", extensions }] });
+  return result.canceled ? "" : result.filePaths[0] ?? "";
+});
 ipcMain.handle("media:request", (_event, route: string, method: string, body?: unknown, timeoutMs?: number) => {
   if (!["/media/", "/editing-engine/", "/quality/"].some(prefix => route.startsWith(prefix))) throw new Error("Invalid local API route.");
   return mediaRequest(route, method, body, timeoutMs);

@@ -9,3 +9,8 @@ __pycache__/
 .tmp-*/
 tmp????????/
 .m4-visual-frame-*/
+*.mp4
+*.mov
+*.wav
+*.db
+*.sqlite*

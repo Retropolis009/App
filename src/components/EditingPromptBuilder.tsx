@@ -100,7 +100,7 @@ const TRANSITION_OPTIONS = [
 const EDIT_TOGGLES: EditToggle[] = [
   { id: "select_best", label: "Select & trim best clips", description: "Keep strongest spoken & visual segments only.", support: "cep" },
   { id: "reorder", label: "Reorder for stronger hook", description: "Open with the most engaging moment first.", support: "cep" },
-  { id: "remove_silence", label: "Tighten long pauses", description: "Trim awkward silence and dead air between lines.", support: "planned" },
+  { id: "remove_silence", label: "Tighten long pauses", description: "Use local FFmpeg silence detection with safe speech padding in the offline rough cut.", support: "cep" },
   { id: "b_roll", label: "Layer B-roll cutaways", description: "Cover edits with matching silent/visual shots.", support: "planned" },
   { id: "captions", label: "Add subtitles / captions", description: "Burned-in or styled captions for spoken audio.", support: "planned" },
   { id: "titles", label: "Title overlays / lower thirds", description: "Key takeaways, names, and section headers.", support: "planned" },
@@ -120,8 +120,10 @@ type EditingPromptBuilderProps = {
   editingPlanConfig: EditingPlanConfig | null;
   assets: Asset[];
   selectedAsset: Asset | undefined;
+  audioOnlySelected: boolean;
   selectedMediaOnly: boolean;
   onSelectedMediaOnlyChange: (value: boolean) => void;
+  onTightenPausesChange: (value: boolean) => void;
   editingInstruction: string;
   onEditingInstructionChange: (value: string) => void;
   onGeneratePlan: () => void;
@@ -140,8 +142,10 @@ export function EditingPromptBuilder({
   editingPlanConfig,
   assets,
   selectedAsset,
+  audioOnlySelected,
   selectedMediaOnly,
   onSelectedMediaOnlyChange,
+  onTightenPausesChange,
   editingInstruction,
   onEditingInstructionChange,
   onGeneratePlan,
@@ -178,6 +182,7 @@ export function EditingPromptBuilder({
   const activePacing = PACING_OPTIONS.find((item) => item.id === pacing) ?? PACING_OPTIONS[1];
   const activeStyle = STYLE_OPTIONS.find((item) => item.id === style) ?? STYLE_OPTIONS[0];
   const activeTransition = TRANSITION_OPTIONS.find((item) => item.id === transition) ?? TRANSITION_OPTIONS[0];
+  const selectedMediaLabel = "Use selected file only";
 
   const assembledPrompt = useMemo(() => {
     const lines: string[] = [];
@@ -270,8 +275,37 @@ export function EditingPromptBuilder({
 
   const adjustDuration = (delta: number) => setDuration(durationSeconds + delta);
 
+  const applyWorkflowPreset = (preset: "podcast" | "reel" | "pauses" | "hook") => {
+    setWorkspaceTab("prompt");
+    setMode("guided");
+    if (preset === "podcast") {
+      selectVideoType(VIDEO_TYPES.find((item) => item.id === "interview") ?? VIDEO_TYPES[0]);
+      setSelectedOps(["select_best", "reorder", "remove_silence"]);
+      onTightenPausesChange(true);
+      setGoal("Create a clear, engaging multi-camera podcast edit with strong speaker coverage.");
+    } else if (preset === "reel") {
+      selectVideoType(VIDEO_TYPES.find((item) => item.id === "short") ?? VIDEO_TYPES[0]);
+      setDuration(30);
+      setPacing("fast");
+      setSelectedOps(["select_best", "reorder"]);
+      setGoal("Make a vertical reel that opens with the strongest moment.");
+    } else if (preset === "pauses") {
+      setSelectedOps((current) => current.includes("remove_silence") ? current : [...current, "remove_silence"]);
+      onTightenPausesChange(true);
+      setGoal("Tighten long pauses while preserving natural breathing room and complete thoughts.");
+      setBuilderStep(3);
+    } else {
+      setSelectedOps(["select_best"]);
+      setGoal("Use only the strongest hook and most compelling opening soundbite.");
+    }
+  };
+
   const toggleOp = (id: string) => {
-    setSelectedOps((current) => (current.includes(id) ? current.filter((item) => item !== id) : [...current, id]));
+    const selected = !selectedOps.includes(id);
+    setSelectedOps((current) => {
+      return selected ? [...current, id] : current.filter((item) => item !== id);
+    });
+    if (id === "remove_silence") onTightenPausesChange(selected);
   };
 
   const copyPrompt = async () => {
@@ -295,6 +329,7 @@ export function EditingPromptBuilder({
     setStyle("clean");
     setTransition("cut");
     setSelectedOps(["select_best", "reorder"]);
+    onTightenPausesChange(false);
     setMusic("No background music");
     setMustInclude("");
     setExcludeNotes("");
@@ -316,6 +351,13 @@ export function EditingPromptBuilder({
 
   return (
     <div className="prompt-builder">
+      <div className="workflow-preset-row" aria-label="Prompt presets">
+        <span>Start with a preset</span>
+        <button type="button" className="workflow-preset" onClick={() => applyWorkflowPreset("podcast")}>Podcast Multi-Cam</button>
+        <button type="button" className="workflow-preset" onClick={() => applyWorkflowPreset("reel")}>30s Vertical Reel</button>
+        <button type="button" className="workflow-preset" onClick={() => applyWorkflowPreset("pauses")}>Tighten Pauses</button>
+        <button type="button" className="workflow-preset" onClick={() => applyWorkflowPreset("hook")}>Best Hook Only</button>
+      </div>
       <div className="prompt-workspace-tabs" role="tablist" aria-label="Editing workflow">
         <button type="button" role="tab" aria-selected={workspaceTab === "prompt"} className={workspaceTab === "prompt" ? "active" : ""} onClick={() => setWorkspaceTab("prompt")}>
           <span className="workspace-tab-number">01</span><span><strong>Prompt Builder</strong><small>Create And Review Your Prompt</small></span>
@@ -523,6 +565,7 @@ export function EditingPromptBuilder({
                         type="button"
                         key={op.id}
                         className={`option-card toggle-card ${active ? "selected" : ""}`}
+                        aria-pressed={active}
                         onClick={() => toggleOp(op.id)}
                       >
                         <div className="toggle-card-head">
@@ -710,10 +753,11 @@ export function EditingPromptBuilder({
               type="checkbox"
               checked={selectedMediaOnly}
               onChange={(event) => onSelectedMediaOnlyChange(event.target.checked)}
-              disabled={selectedAsset?.media_kind !== "video"}
+              disabled={!selectedAsset || audioOnlySelected}
             />
-            Use selected video only{selectedAsset ? ` (${selectedAsset.filename})` : ""}
+            {selectedMediaLabel}{selectedAsset ? ` (${selectedAsset.filename})` : ""}
           </label>
+          {audioOnlySelected && <small className="selected-file-hint">Audio-only file selected — your project videos will be included automatically.</small>}
           <button
             type="button"
             className="generate-plan-button"
@@ -721,6 +765,7 @@ export function EditingPromptBuilder({
           >
             Continue To Generate Plan <span aria-hidden="true">→</span>
           </button>
+          {!editingPlanConfig?.configured && <small className="offline-plan-note">AI prompt-to-plan needs API credits. Local sync, offline rough cut, and pause tightening work offline.</small>}
           {generationFeedback && (generationFeedback.startsWith("Plan generated") || generationFeedback.startsWith("Plan request queued") ? <p className="callout success action-outcome" role="status">{generationFeedback}</p> : <ErrorNotice message={generationFeedback} compact />)}
         </div>
       </div>
@@ -729,9 +774,10 @@ export function EditingPromptBuilder({
       {workspaceTab === "generate" && <section className="plan-generation-tab">
         <div className="plan-generation-heading"><span className="generation-icon" aria-hidden="true">✦</span><div><p className="eyebrow">STEP 2 · AI PLAN GENERATION</p><h3>Turn Your Prompt Into An Editing Plan</h3><p className="section-help">Review your prompt, choose the source footage, then generate a structured plan for review.</p></div></div>
         <div className="generation-prompt-preview"><span className="sub-label">Prompt Being Sent</span><p>{editingInstruction || "Your prompt is empty. Return to Prompt Builder to create one."}</p><button type="button" className="tiny secondary" onClick={() => setWorkspaceTab("prompt")}>Edit Prompt</button></div>
-        <label className="checkbox-label generation-source"><input type="checkbox" checked={selectedMediaOnly} onChange={(event) => onSelectedMediaOnlyChange(event.target.checked)} disabled={selectedAsset?.media_kind !== "video"} />Use Selected Video Only{selectedAsset ? ` (${selectedAsset.filename})` : ""}</label>
+        <label className="checkbox-label generation-source"><input type="checkbox" checked={selectedMediaOnly} onChange={(event) => onSelectedMediaOnlyChange(event.target.checked)} disabled={!selectedAsset || audioOnlySelected} />{selectedMediaLabel}{selectedAsset ? ` (${selectedAsset.filename})` : ""}</label>
+        {audioOnlySelected && <small className="selected-file-hint">Audio-only file selected — your project videos will be included automatically.</small>}
         <div className="generation-action-row"><span className={`transcription-config-badge ${editingPlanConfig?.configured ? "configured" : "missing"}`}>{editingPlanConfig?.configured ? `${editingPlanConfig.provider} · ${editingPlanConfig.model}` : "AI Setup Required"}</span>
-          <button type="button" className="generate-plan-button prominent-generate" onClick={onGeneratePlan} disabled={generationBusy || !editingPlanConfig?.configured || !hasGenerationContext || editingInstruction.trim().length < 5 || assets.length === 0 || (selectedMediaOnly && selectedAsset?.media_kind !== "video")}>
+          <button type="button" className="generate-plan-button prominent-generate" onClick={onGeneratePlan} disabled={generationBusy || !editingPlanConfig?.configured || !hasGenerationContext || editingInstruction.trim().length < 5 || assets.length === 0 || (selectedMediaOnly && (!selectedAsset || audioOnlySelected))}>
             {generationBusy && <span className="inline-spinner" aria-hidden="true" />}{generationBusy ? "Generating Plan…" : editingPlanConfig?.configured && hasGenerationContext ? "Generate Editing Plan" : "Requires API Credits"}
           </button>
         </div>

@@ -1,6 +1,7 @@
 """Provider interface and OpenAI file-transcription adapter."""
 
 import json
+import logging
 import mimetypes
 import os
 import time
@@ -10,9 +11,12 @@ from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from app.config import load_local_env
+from app.config import (FASTER_WHISPER_COMPUTE_TYPE, FASTER_WHISPER_DEVICE,
+                        FASTER_WHISPER_MODEL, FASTER_WHISPER_TASK,
+                        TRANSCRIPTION_LANGUAGE, load_local_env)
 
 load_local_env()
+logger = logging.getLogger(__name__)
 
 
 class TranscriptionProvider(Protocol):
@@ -40,8 +44,8 @@ class OpenAITranscriptionProvider:
     def configured(self) -> bool:
         return bool(self.api_key.strip())
 
-    def transcribe_file(self, path: Path, language: str | None = None) -> dict[str, Any]:
-        language = language or os.getenv("TRANSCRIPTION_LANGUAGE", "").strip() or None
+    def transcribe_file(self, path: Path, language: str | None = None, task: str | None = None) -> dict[str, Any]:
+        language = language or TRANSCRIPTION_LANGUAGE or None
         if not self.configured:
             raise TranscriptionError("OpenAI transcription is not configured. Set OPENAI_API_KEY in Windows environment variables or the project .env file, then restart the desktop app.")
         if not path.is_file():
@@ -76,8 +80,17 @@ class OpenAITranscriptionProvider:
                     payload = json.loads(response.read().decode("utf-8"))
                 if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
                     raise TranscriptionError("OpenAI returned an unexpected transcription response.")
-                if self.model != "whisper-1" and not payload.get("segments") and not payload.get("words"):
-                    raise TranscriptionError(f"Model '{self.model}' did not return timestamps required for editing. Use whisper-1 until its Feb 26, 2027 shutdown or set OPENAI_TRANSCRIPTION_PROVIDER=faster-whisper.")
+                if self.model not in {"whisper-1", "gpt-4o-transcribe-diarize"} and not payload.get("segments") and not payload.get("words"):
+                    # Newer transcription models return text without timestamp fields. Keep
+                    # the adapter usable by representing the whole upload as one timed segment.
+                    # Local faster-whisper remains the option for word-accurate edit points.
+                    try:
+                        from app.media.probe import probe_media
+                        duration = float((probe_media(path) or {}).get("duration") or 0.0)
+                    except Exception:
+                        duration = 0.0
+                    if duration > 0 and payload.get("text"):
+                        payload["segments"] = [{"start": 0.0, "end": duration, "text": payload["text"]}]
                 return payload
             except HTTPError as error:
                 detail = self._error_detail(error.read())
@@ -113,7 +126,11 @@ class FasterWhisperProvider:
     name = "faster-whisper"
 
     def __init__(self):
-        self.model = os.getenv("FASTER_WHISPER_MODEL", "small")
+        # large-v3-turbo gives materially stronger Urdu and Urdu-English code-switch accuracy than small.
+        self.model = FASTER_WHISPER_MODEL
+        self.device = FASTER_WHISPER_DEVICE or "auto"
+        self.compute_type = FASTER_WHISPER_COMPUTE_TYPE or "int8"
+        self.task = FASTER_WHISPER_TASK if FASTER_WHISPER_TASK in {"transcribe", "translate"} else "transcribe"
         self._loaded_model = None
 
     @property
@@ -124,17 +141,38 @@ class FasterWhisperProvider:
         except ImportError:
             return False
 
-    def transcribe_file(self, path: Path, language: str | None = None) -> dict[str, Any]:
-        language = language or os.getenv("TRANSCRIPTION_LANGUAGE", "").strip() or None
+    def transcribe_file(self, path: Path, language: str | None = None, task: str | None = None) -> dict[str, Any]:
+        language = language or TRANSCRIPTION_LANGUAGE or None
+        selected_task = task if task in {"transcribe", "translate"} else self.task
         try:
             from faster_whisper import WhisperModel
         except ImportError as error:
             raise TranscriptionError("Local transcription needs faster-whisper. Install it in the backend environment or set OPENAI_TRANSCRIPTION_PROVIDER=openai.") from error
         if self._loaded_model is None:
-            self._loaded_model = WhisperModel(self.model, device=os.getenv("FASTER_WHISPER_DEVICE", "cpu"), compute_type=os.getenv("FASTER_WHISPER_COMPUTE_TYPE", "int8"))
-        segments, info = self._loaded_model.transcribe(str(path), language=language, word_timestamps=True, vad_filter=False)
+            try:
+                self._loaded_model = WhisperModel(self.model, device=self.device, compute_type=self.compute_type)
+            except Exception as error:
+                if self.device == "cpu":
+                    raise TranscriptionError(f"Could not load the local speech model on CPU: {error}") from error
+                logger.warning("GPU speech-model startup failed; retrying locally on CPU with int8. This transcription will be slower. Details: %s", error)
+                self.device, self.compute_type = "cpu", "int8"
+                try:
+                    self._loaded_model = WhisperModel(self.model, device="cpu", compute_type="int8")
+                except Exception as cpu_error:
+                    raise TranscriptionError(f"Could not load the local speech model on GPU or CPU: {cpu_error}") from cpu_error
+        try:
+            segments, info = self._loaded_model.transcribe(str(path), language=language, task=selected_task, word_timestamps=True, vad_filter=False)
+            segment_values = list(segments)
+        except Exception as error:
+            if self.device == "cpu":
+                raise TranscriptionError(f"Local transcription failed: {error}") from error
+            logger.warning("GPU transcription failed; retrying locally on CPU with int8. This transcription will be slower. Details: %s", error)
+            self.device, self.compute_type = "cpu", "int8"
+            self._loaded_model = WhisperModel(self.model, device="cpu", compute_type="int8")
+            segments, info = self._loaded_model.transcribe(str(path), language=language, task=selected_task, word_timestamps=True, vad_filter=False)
+            segment_values = list(segments)
         segment_rows, word_rows, text_rows = [], [], []
-        for segment in segments:
+        for segment in segment_values:
             text_rows.append(segment.text.strip())
             segment_rows.append({"start": float(segment.start), "end": float(segment.end), "text": segment.text.strip()})
             for word in segment.words or []:

@@ -1,6 +1,7 @@
 """Offline audio sync proposals for camera and recorder assets."""
 from __future__ import annotations
 import json
+import hashlib
 import math
 import subprocess
 import tempfile
@@ -12,6 +13,29 @@ from app.media.probe import probe_media, tool_path
 SAMPLE_RATE = 16_000
 WINDOW_SECONDS = 12
 MAX_SEARCH_SECONDS = 90
+
+
+def normalize_audio_48k(path: Path, cache_dir: Path | None = None, drift_ppm: float | None = None) -> Path:
+    """Create/reuse a non-destructive cached 48 kHz PCM copy for sync or drift correction."""
+    cache_dir = cache_dir or Path.home() / ".ai-video-automation" / "sync-cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    stat = path.stat()
+    identity = f"{path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|48000|{drift_ppm or 0:.4f}"
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+    suffix = "-drift" if drift_ppm is not None else ""
+    output = cache_dir / f"{digest}{suffix}-48k.wav"
+    if output.is_file() and output.stat().st_size > 44:
+        return output
+    command = [tool_path("ffmpeg"), "-v", "error", "-i", str(path), "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "48000"]
+    if drift_ppm is not None:
+        corrected_rate = round(48_000 * (1.0 + float(drift_ppm) / 1_000_000.0))
+        command.extend(["-af", f"asetrate={corrected_rate},aresample=48000"])
+    command.extend(["-c:a", "pcm_s24le", "-y", str(output)])
+    result = subprocess.run(command, capture_output=True, timeout=3600)
+    if result.returncode or not output.is_file() or output.stat().st_size <= 44:
+        output.unlink(missing_ok=True)
+        raise RuntimeError(result.stderr.decode(errors="replace")[-1200:] or f"FFmpeg could not create the 48 kHz cached copy for {path.name}.")
+    return output
 
 
 def _audio(path: Path, start: float, duration: float) -> np.ndarray:
@@ -77,7 +101,7 @@ def _audio_rate(path: Path) -> int | None:
         return None
 
 
-def analyze_sync(assets: list[dict[str, Any]], master_asset_id: str, *, max_search_seconds: float = MAX_SEARCH_SECONDS) -> dict[str, Any]:
+def analyze_sync(assets: list[dict[str, Any]], master_asset_id: str, *, max_search_seconds: float = MAX_SEARCH_SECONDS, cache_dir: Path | None = None, correct_drift: bool = False) -> dict[str, Any]:
     import numpy as np
     if len(assets) < 2:
         raise ValueError("Sync analysis needs at least two imported media files.")
@@ -85,6 +109,7 @@ def analyze_sync(assets: list[dict[str, Any]], master_asset_id: str, *, max_sear
     if master_asset_id not in by_id:
         raise ValueError("Choose a master audio asset from this project.")
     probed = {asset_id: _probe(Path(asset["original_path"])) for asset_id, asset in by_id.items()}
+    normalized_paths = {asset_id: normalize_audio_48k(Path(asset["original_path"]), cache_dir) for asset_id, info in probed.items() if info.get("has_audio")}
     master = by_id[master_asset_id]
     master_info = probed[master_asset_id]
     if not master_info.get("has_audio"):
@@ -92,11 +117,11 @@ def analyze_sync(assets: list[dict[str, Any]], master_asset_id: str, *, max_sear
     duration = float(master_info.get("duration") or 0)
     project_fps = next((probed[item["id"]].get("average_fps") or probed[item["id"]].get("nominal_fps") for item in assets if item["media_kind"] == "video" and (probed[item["id"]].get("average_fps") or probed[item["id"]].get("nominal_fps"))), 0)
     targets = sorted(set([min(15.0, max(0, duration - WINDOW_SECONDS)), max(0, duration / 2 - WINDOW_SECONDS / 2), max(0, duration - WINDOW_SECONDS - 1)]))
-    master_samples = [_audio(Path(master["original_path"]), timestamp, WINDOW_SECONDS) for timestamp in targets]
+    master_samples = [_audio(normalized_paths[master_asset_id], timestamp, WINDOW_SECONDS) for timestamp in targets]
     clips = []
     for asset_id, asset in by_id.items():
         info = probed[asset_id]
-        base = {"asset_id": asset_id, "filename": asset["filename"], "duration_seconds": info.get("duration"), "audio_sample_rate_hz": info.get("audio_sample_rate_hz"), "sample_rate_warning": info.get("sample_rate_warning", False), "vfr_warning": info.get("vfr_warning", False), "nominal_fps": info.get("nominal_fps"), "average_fps": info.get("average_fps")}
+        base = {"asset_id": asset_id, "filename": asset["filename"], "duration_seconds": info.get("duration"), "audio_sample_rate_hz": info.get("audio_sample_rate_hz"), "source_sample_rate_warning": info.get("sample_rate_warning", False), "sample_rate_warning": False, "normalized_audio_path": str(normalized_paths[asset_id]) if asset_id in normalized_paths else None, "normalization_applied": asset_id in normalized_paths and info.get("audio_sample_rate_hz") not in {None, 48000}, "vfr_warning": info.get("vfr_warning", False), "nominal_fps": info.get("nominal_fps"), "average_fps": info.get("average_fps")}
         if asset_id == master_asset_id:
             clips.append({**base, "offset_seconds": 0.0, "offset_ms": 0.0, "offset_frames": 0.0, "confidence": 1.0, "drift_ppm": 0.0, "drift_ms_per_hour": 0.0, "manual_review_required": False, "samples": []})
             continue
@@ -110,7 +135,7 @@ def analyze_sync(assets: list[dict[str, Any]], master_asset_id: str, *, max_sear
             candidate_length = min(WINDOW_SECONDS + max_search_seconds * 2, max(0, candidate_duration - candidate_start))
             if candidate_length < WINDOW_SECONDS:
                 offsets.append(float("nan")); confidences.append(0.0); continue
-            candidate_sample = _audio(Path(asset["original_path"]), candidate_start, candidate_length)
+            candidate_sample = _audio(normalized_paths[asset_id], candidate_start, candidate_length)
             lag, confidence = _match(master_sample, candidate_sample)
             offsets.append(timestamp - (candidate_start + lag))
             confidences.append(confidence)
@@ -121,5 +146,7 @@ def analyze_sync(assets: list[dict[str, Any]], master_asset_id: str, *, max_sear
         elapsed = targets[good[-1]] - targets[good[0]] if len(good) > 1 else 0.0
         drift = ((end_offset - start_offset) / elapsed * 1_000_000) if elapsed > 0 else 0.0
         fps = info.get("average_fps") or info.get("nominal_fps") or project_fps
-        clips.append({**base, "offset_seconds": average_offset, "offset_ms": average_offset * 1000 if average_offset is not None else None, "offset_frames": average_offset * fps if average_offset is not None else None, "confidence": confidence, "drift_ppm": drift, "drift_ms_per_hour": drift * 3.6, "manual_review_required": confidence < 0.25 or average_offset is None, "drift_warning": abs(drift) > 50, "samples": [{"master_time_seconds": targets[index], "offset_seconds": offsets[index], "confidence": confidences[index]} for index in good]})
+        drift_warning = abs(drift) > 50
+        corrected_path = normalize_audio_48k(normalized_paths[asset_id], cache_dir, drift) if correct_drift and drift_warning else None
+        clips.append({**base, "offset_seconds": average_offset, "offset_ms": average_offset * 1000 if average_offset is not None else None, "offset_frames": average_offset * fps if average_offset is not None else None, "confidence": confidence, "drift_ppm": drift, "drift_ms_per_hour": drift * 3.6, "manual_review_required": confidence < 0.25 or average_offset is None, "drift_warning": drift_warning, "drift_corrected_audio_path": str(corrected_path) if corrected_path else None, "drift_correction_applied_to_original": False, "samples": [{"master_time_seconds": targets[index], "offset_seconds": offsets[index], "confidence": confidences[index]} for index in good]})
     return {"master_asset_id": master_asset_id, "sample_rate_hz": SAMPLE_RATE, "method": "offline normalized FFT cross-correlation", "max_search_seconds": max_search_seconds, "clips": clips, "warning": "Offsets are proposals. Review low-confidence clips manually before using them in an edit."}

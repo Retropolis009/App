@@ -22,6 +22,13 @@ def load_local_env() -> None:
 
 load_local_env()
 
+FASTER_WHISPER_MODEL = os.getenv("FASTER_WHISPER_MODEL", "large-v3-turbo").strip()
+FASTER_WHISPER_DEVICE = os.getenv("FASTER_WHISPER_DEVICE", "auto").strip().lower()
+FASTER_WHISPER_COMPUTE_TYPE = os.getenv("FASTER_WHISPER_COMPUTE_TYPE", "int8").strip().lower()
+FASTER_WHISPER_TASK = os.getenv("FASTER_WHISPER_TASK", "transcribe").strip().lower()
+TRANSCRIPTION_LANGUAGE = os.getenv("TRANSCRIPTION_LANGUAGE", "ur").strip()
+HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
+
 
 def setting(name: str, default: str) -> str:
     return os.getenv(name, default).strip()

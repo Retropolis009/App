@@ -8,6 +8,7 @@ from app.media.probe import tool_status
 from app.media.editing_plan_provider import EditingPlanError, OpenAIEditingPlanProvider
 from app.media.service import database, media_service
 from app.media.sync import analyze_sync
+from app.media.transcription_pipeline import transcript_to_srt
 
 router = APIRouter(prefix="/media", tags=["media"])
 
@@ -15,7 +16,7 @@ class ProjectRequest(BaseModel): name: str = Field(min_length=1, max_length=120)
 class ImportRequest(BaseModel): paths: list[str] = Field(min_length=1, max_length=500)
 class EditingPlanRequest(BaseModel): instruction: str = Field(min_length=5, max_length=12000); asset_ids: list[str] | None = Field(default=None, max_length=200)
 class EditingPlanRevisionRequest(BaseModel): instruction: str = Field(min_length=3, max_length=4000)
-class SyncRequest(BaseModel): asset_ids: list[str] = Field(min_length=2, max_length=100); master_asset_id: str | None = None; max_search_seconds: float = Field(default=90, ge=5, le=600)
+class SyncRequest(BaseModel): asset_ids: list[str] = Field(min_length=2, max_length=100); master_asset_id: str | None = None; max_search_seconds: float = Field(default=90, ge=5, le=600); correct_drift: bool = False
 class SyncOverrideRequest(BaseModel): asset_id: str; offset_seconds: float = Field(ge=-86400, le=86400)
 
 def _with_transcript_evidence(request: dict):
@@ -115,7 +116,7 @@ def sync_project(project_id: str, body: SyncRequest):
                     candidates.append((asset["media_kind"] != "audio", meta.get("audio_sample_rate_hz") != 48000, -float(meta.get("duration") or 0), asset["id"]))
             if not candidates: raise HTTPException(422, "No sync source contains audio.")
             master_id = min(candidates)[-1]
-        result = analyze_sync(selected, master_id, max_search_seconds=body.max_search_seconds)
+        result = analyze_sync(selected, master_id, max_search_seconds=body.max_search_seconds, cache_dir=media_service.sync_dir / "audio-cache", correct_drift=body.correct_drift)
         media_service.save_sync(project_id, result)
         return result
     except (ValueError, RuntimeError, ModuleNotFoundError) as error:
@@ -139,6 +140,20 @@ def transcript(project_id: str, asset_id: str):
     if not database.get_project(project_id) or not database.project_has_asset(project_id, asset_id):
         raise HTTPException(404, "Media asset was not found in this project.")
     return database.get_transcript(project_id, asset_id)
+
+@router.get("/projects/{project_id}/assets/{asset_id}/transcript.srt")
+def transcript_srt(project_id: str, asset_id: str):
+    if not database.get_project(project_id) or not database.project_has_asset(project_id, asset_id):
+        raise HTTPException(404, "Media asset was not found in this project.")
+    record = database.get_transcript(project_id, asset_id)
+    if not record or record.get("status") != "completed":
+        raise HTTPException(409, "Complete the transcript before exporting subtitles.")
+    content = transcript_to_srt(record.get("segments") or [])
+    if not content:
+        raise HTTPException(409, "This transcript has no valid timed segments to export.")
+    asset = database.get_asset(asset_id) or {}
+    filename = Path(asset.get("filename") or "transcript").stem + ".srt"
+    return {"filename": filename, "content": content, "encoding": "UTF-8"}
 
 @router.get("/projects/{project_id}/assets/{asset_id}/visual-analysis")
 def visual_analysis(project_id: str, asset_id: str):
@@ -201,9 +216,9 @@ def approve_editing_plan(project_id: str, request_id: str, revision_id: str):
         raise HTTPException(409, str(e)) from e
 
 @router.post("/projects/{project_id}/assets/{asset_id}/transcribe")
-def start_transcription(project_id: str, asset_id: str, mode: str = Query(default="multi_track", pattern="^(multi_track|single_track)$")):
+def start_transcription(project_id: str, asset_id: str, mode: str = Query(default="single_track", pattern="^(multi_track|single_track)$"), task: str = Query(default="transcribe", pattern="^(transcribe|translate)$")):
     try:
-        return media_service.start_transcription(project_id, asset_id, mode)
+        return media_service.start_transcription(project_id, asset_id, mode, task)
     except ValueError as e:
         raise HTTPException(422, str(e)) from e
 

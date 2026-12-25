@@ -11,6 +11,31 @@ from app.media.transcription import TranscriptionProvider
 UPLOAD_TARGET = 20 * 1024 * 1024
 
 
+def srt_timestamp(seconds: float) -> str:
+    """Format seconds using standard SRT HH:MM:SS,mmm timestamps."""
+    milliseconds = max(0, round(float(seconds) * 1000))
+    hours, remainder = divmod(milliseconds, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    whole_seconds, millis = divmod(remainder, 1000)
+    return f"{hours:02d}:{minutes:02d}:{whole_seconds:02d},{millis:03d}"
+
+
+def transcript_to_srt(segments: list[dict[str, Any]]) -> str:
+    """Serialize transcript segments as UTF-8-ready SRT text without changing Unicode text."""
+    blocks: list[str] = []
+    for segment in segments:
+        text = str(segment.get("text") or "").strip()
+        try:
+            start, end = float(segment["start_seconds"]), float(segment["end_seconds"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        start = max(0.0, start)
+        if not text or end <= start:
+            continue
+        blocks.append(f"{len(blocks) + 1}\n{srt_timestamp(start)} --> {srt_timestamp(end)}\n{text}")
+    return "\n\n".join(blocks) + ("\n" if blocks else "")
+
+
 def transcribe_audio_file(
     audio_path: Path,
     chunk_dir: Path,
@@ -18,6 +43,7 @@ def transcribe_audio_file(
     *,
     source_offset: float = 0.0,
     language: str | None = None,
+    task: str | None = None,
     stage: Callable[[str, int | None, bool], None] | None = None,
 ) -> dict[str, Any]:
     metadata = probe_media(audio_path)
@@ -38,7 +64,10 @@ def transcribe_audio_file(
 
     for index, (chunk_path, chunk_start, chunk_end) in enumerate(chunks, start=1):
         report(f"Transcribing chunk {index}/{total}", None, False)
-        response = provider.transcribe_file(chunk_path, language)
+        if task and provider.name == "faster-whisper":
+            response = provider.transcribe_file(chunk_path, language, task)
+        else:
+            response = provider.transcribe_file(chunk_path, language)
         detected_languages = response.get("languages")
         language_result = language_result or response.get("language") or (detected_languages[0].get("code") if isinstance(detected_languages, list) and detected_languages and isinstance(detected_languages[0], dict) else None)
         local_words = response.get("words") if isinstance(response.get("words"), list) else []

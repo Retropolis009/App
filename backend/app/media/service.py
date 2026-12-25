@@ -1,5 +1,6 @@
 import os
 import json
+import logging
 import threading
 from pathlib import Path
 from typing import Any
@@ -16,9 +17,11 @@ from app.media.editing_plan_pipeline import build_media_context, generate_valid_
 from app.media.editing_plan_provider import OpenAIEditingPlanProvider
 from app.media.speakers import diarize_multitrack, diarize_pyannote
 from app.storage.database import Database
+from app.config import FASTER_WHISPER_TASK
 
 VIDEO = {".mp4", ".mov", ".mxf", ".avi", ".m4v", ".mkv", ".webm", ".mpg", ".mpeg", ".wmv"}
 AUDIO = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".wma", ".aiff"}
+logger = logging.getLogger(__name__)
 
 
 def _bounded_setting(name: str, default: int, maximum: int) -> int:
@@ -120,9 +123,15 @@ class MediaService:
     @staticmethod
     def transcription_configuration() -> dict[str, Any]:
         provider = transcription_provider()
+        try:
+            import importlib.util
+            pyannote_installed = importlib.util.find_spec("pyannote.audio") is not None
+        except (ImportError, ModuleNotFoundError, ValueError):
+            pyannote_installed = False
+        hf_token_configured = bool(os.getenv("HF_TOKEN", "").strip())
         word_timestamps = provider.name == "faster-whisper" or provider.model == "whisper-1"
         deprecated = provider.name == "openai" and provider.model in {"whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe", "gpt-4o-transcribe-diarize"}
-        return {"provider": provider.name, "model": provider.model, "configured": provider.configured, "word_timestamps": word_timestamps, "speaker_labels": provider.name == "openai" and provider.model == "gpt-4o-transcribe-diarize", "deprecated": deprecated, "warning": "Scheduled to shut down February 26, 2027; switch to faster-whisper for word timestamps." if deprecated else None, "configuration_help": None if provider.configured else "Set OPENAI_API_KEY in Windows environment variables or the project .env file, then restart the desktop app."}
+        return {"provider": provider.name, "model": provider.model, "task": FASTER_WHISPER_TASK if FASTER_WHISPER_TASK in {"translate", "transcribe"} else "transcribe", "configured": provider.configured, "word_timestamps": word_timestamps, "speaker_labels": provider.name == "openai" and provider.model == "gpt-4o-transcribe-diarize", "deprecated": deprecated, "warning": "Scheduled to shut down February 26, 2027; switch to faster-whisper for word timestamps." if deprecated else None, "configuration_help": None if provider.configured else ("Install faster-whisper in the backend environment to transcribe locally." if provider.name == "faster-whisper" else "Set OPENAI_API_KEY in Windows environment variables or the project .env file, then restart the desktop app."), "diarization": {"package_installed": pyannote_installed, "token_configured": hf_token_configured, "configured": pyannote_installed and hf_token_configured, "setup_note": None if pyannote_installed and hf_token_configured else "Speaker labels need optional pyannote.audio and an HF_TOKEN. Transcription still works; camera switching can use Wide shot."}}
 
     @staticmethod
     def visual_configuration() -> dict[str, Any]:
@@ -200,7 +209,7 @@ class MediaService:
             self._schedule(job["id"])
         return {"analysis": self.db.get_visual_analysis(project_id, asset_id), "job": self.db.get_job(job["id"]), "already_completed": False}
 
-    def start_transcription(self, project_id: str, asset_id: str, mode: str = "multi_track") -> dict[str, Any]:
+    def start_transcription(self, project_id: str, asset_id: str, mode: str = "single_track", task: str = FASTER_WHISPER_TASK) -> dict[str, Any]:
         if not self.db.get_project(project_id) or not self.db.project_has_asset(project_id, asset_id):
             raise ValueError("Media asset was not found in this project.")
         asset = self.db.get_asset(asset_id)
@@ -208,15 +217,22 @@ class MediaService:
             raise ValueError("This media asset does not contain an audio stream to transcribe.")
         if mode not in {"multi_track", "single_track"}:
             raise ValueError("Diarization mode must be multi_track or single_track.")
+        if task not in {"transcribe", "translate"}:
+            task = "transcribe"
         self.diarization_dir.mkdir(parents=True, exist_ok=True)
-        (self.diarization_dir / f"{project_id}-{asset_id}.json").write_text(json.dumps({"mode": mode}), encoding="utf-8")
         provider = transcription_provider()
-        if mode == "single_track" and provider.name != "faster-whisper":
-            raise ValueError("Single-track offline diarization requires OPENAI_TRANSCRIPTION_PROVIDER=faster-whisper.")
+        if provider.name != "faster-whisper":
+            task = "transcribe"
+        (self.diarization_dir / f"{project_id}-{asset_id}.json").write_text(json.dumps({"mode": mode, "task": task}), encoding="utf-8")
         existing = self.db.get_transcript(project_id, asset_id)
-        job, created = self.db.create_or_get_job(project_id, asset_id, "transcription")
-        if existing and existing["status"] == "completed":
+        if existing and existing["status"] == "completed" and (existing.get("audio_analysis") or {}).get("transcription_task", "transcribe") == task and (existing.get("audio_analysis") or {}).get("diarization_mode", "multi_track") == mode:
+            job, _ = self.db.create_or_get_job(project_id, asset_id, "transcription")
             return {"transcript": existing, "job": job, "already_completed": True}
+        if existing and existing["status"] == "completed":
+            job = self.db.create_job(project_id, asset_id, "transcription")
+            created = True
+        else:
+            job, created = self.db.create_or_get_job(project_id, asset_id, "transcription")
         if job["status"] == "queued":
             self.db.set_transcript_state(project_id, asset_id, provider.name, provider.model, "queued")
             self._schedule(job["id"])
@@ -306,6 +322,8 @@ class MediaService:
         self.db.set_transcript_state(project_id, asset_id, provider.name, provider.model, "processing")
         self.db.update_job(job_id, status="running", progress=0, progress_known=False, stage="Checking transcription configuration", increment_attempt=True)
         if not provider.configured:
+            if provider.name == "faster-whisper":
+                raise RuntimeError("Local transcription needs faster-whisper installed in the backend Python environment.")
             raise RuntimeError("OpenAI transcription is not configured. Set OPENAI_API_KEY in Windows environment variables or the project .env file, then restart the desktop app.")
         source = Path(asset["original_path"])
         if not source.is_file():
@@ -327,29 +345,37 @@ class MediaService:
         asset_sync = next((item for item in sync.get("clips", []) if item.get("asset_id") == asset_id), None)
         master_shift = float(asset_sync.get("offset_seconds") or 0.0) if asset_sync and not asset_sync.get("manual_review_required") else 0.0
         language = os.getenv("TRANSCRIPTION_LANGUAGE", "").strip() or None
-        result = transcribe_audio_file(audio_path, self.analysis_dir / asset_id / "transcription-chunks", provider, source_offset=float(start_offset) + master_shift, language=language, stage=update_stage)
         mode_path = self.diarization_dir / f"{project_id}-{asset_id}.json"
-        mode = json.loads(mode_path.read_text(encoding="utf-8")).get("mode", "multi_track") if mode_path.is_file() else "multi_track"
+        mode_settings = json.loads(mode_path.read_text(encoding="utf-8")) if mode_path.is_file() else {}
+        mode = mode_settings.get("mode", "single_track")
+        task = mode_settings.get("task", FASTER_WHISPER_TASK if FASTER_WHISPER_TASK in {"translate", "transcribe"} else "transcribe")
+        result = transcribe_audio_file(audio_path, self.analysis_dir / asset_id / "transcription-chunks", provider, source_offset=float(start_offset) + master_shift, language=language, task=task, stage=update_stage)
+        diarization_warning = None
         if mode == "single_track":
-            if provider.name == "faster-whisper":
-                for word in result["words"]:
-                    word["start_seconds"] -= float(start_offset) + master_shift
-                    word["end_seconds"] -= float(start_offset) + master_shift
-                diarize_pyannote(result["words"], audio_path)
-                for word in result["words"]:
+            diarization_rows = result["words"] or result["segments"]
+            for word in diarization_rows:
+                word["start_seconds"] -= float(start_offset) + master_shift
+                word["end_seconds"] -= float(start_offset) + master_shift
+            try:
+                diarize_pyannote(diarization_rows, audio_path)
+            except (RuntimeError, ImportError, OSError, ValueError) as error:
+                diarization_warning = "Speaker labels are unavailable. Install pyannote.audio, set HF_TOKEN, and accept the model terms; transcription is still ready and camera switching can use Wide shot."
+                for word in diarization_rows:
+                    word["speaker_id"] = None
+                logger.warning("Single-file speaker diarization skipped: %s", error)
+            finally:
+                for word in diarization_rows:
                     word["start_seconds"] += float(start_offset) + master_shift
                     word["end_seconds"] += float(start_offset) + master_shift
         else:
             tracks = []
             for candidate in self.db.list_media(project_id):
-                if candidate["media_kind"] == "audio":
+                if candidate["media_kind"] == "audio" and candidate["id"] != asset_id:
                     path = Path(candidate["original_path"])
                     if not path.is_file():
                         continue
                     offset = next((float(row.get("offset_seconds") or 0) for row in sync.get("clips", []) if row.get("asset_id") == candidate["id"] and not row.get("manual_review_required")), 0.0)
                     tracks.append({"path": str(path), "offset_seconds": offset, "speaker_id": f"SPEAKER_{len(tracks):02d}"})
-            if not tracks:
-                tracks.append({"path": str(source), "offset_seconds": master_shift, "speaker_id": "SPEAKER_00"})
             diarize_multitrack(result["words"], tracks)
         # Project word labels to transcript segments by overlap majority.
         for segment in result["segments"]:
@@ -360,6 +386,10 @@ class MediaService:
                     counts[word["speaker_id"]] = counts.get(word["speaker_id"], 0.0) + overlap
             segment["speaker_id"] = max(counts, key=counts.get) if counts else None
         result["diarization_mode"] = mode
+        result["audio_analysis"]["diarization_mode"] = mode
+        result["audio_analysis"]["transcription_task"] = task
+        if diarization_warning:
+            result["audio_analysis"]["diarization_warning"] = diarization_warning
         result["timeline_clock"] = "project_master"
         self.record_api_usage(project_id, "2A", provider.name if provider.name == "faster-whisper" else provider.model, asset_id=asset_id, minutes=float(result.get("duration_seconds") or 0) / 60.0)
         speakers = sorted({str(value) for item in result["segments"] + result["words"] if (value := item.get("speaker_id")) is not None})

@@ -12,7 +12,7 @@ An Electron desktop application for AI-assisted editing workflows, with Adobe Pr
 - Visual intelligence: configurable OpenAI vision analysis of selected local keyframes with persisted scene descriptions and transcript correlation
 - Sync proposals: offline FFmpeg scratch audio plus GCC-PHAT analysis, confidence/drift reporting, and saved per-project master offsets
 
-The application has a persistent project media library, transcript and visual intelligence, editing plans, Premiere execution orchestration, and post-export quality review. Transcription requires `OPENAI_API_KEY`; without it, the backend reports the missing configuration and does not create transcript content.
+The application has a persistent project media library, transcript and visual intelligence, editing plans, Premiere execution orchestration, and post-export quality review. Transcription can run locally with faster-whisper and does not require an API key. OpenAI transcription is an optional provider.
 
 ## Editing plan configuration
 
@@ -20,8 +20,15 @@ The editing intelligence workspace reuses backend `OPENAI_API_KEY`; `OPENAI_EDIT
 
 ## Speech transcription configuration
 
-Copy `.env.example` to `.env` and enter `OPENAI_API_KEY`, or set the key as a Windows user environment variable. Windows environment variables take precedence, and restarting the app reloads settings. The default transcription adapter is `whisper-1` because the current file API supports the app's required word timestamps. OpenAI schedules it, `gpt-4o-transcribe`, and `gpt-4o-mini-transcribe` to shut down February 26, 2027. Set `OPENAI_TRANSCRIPTION_PROVIDER=faster-whisper` to use the optional local adapter (`pip install faster-whisper` in `.venv`); it returns the same normalized word/segment structure without API charges. `gpt-transcribe` is not a drop-in replacement for timestamped editing evidence.
+Copy `.env.example` to `.env` and enter `OPENAI_API_KEY`, or set the key as a Windows user environment variable. Windows environment variables take precedence, and restarting the app reloads settings. The recommended setup is `OPENAI_TRANSCRIPTION_PROVIDER=faster-whisper`, `FASTER_WHISPER_MODEL=large-v3-turbo`, `FASTER_WHISPER_DEVICE=auto`, `FASTER_WHISPER_COMPUTE_TYPE=int8`, and `TRANSCRIPTION_LANGUAGE=ur`. Install the local adapter with `python -m pip install faster-whisper` in the backend environment. If CUDA initialization fails, the adapter retries on CPU with int8. OpenAI is an optional provider; `whisper-1` returns word and segment timestamps, while newer text-only models are represented as one whole-file segment.
 
+## Local Auto-Render Reel MP4
+
+Step 4 can render an approved plan without an OpenAI key or Premiere connection. Stage 1 assembles an H.264/AAC base MP4 with FFmpeg, crop-to-fill sizing, optional punch-ins, music duck/overlay, loudness processing, LUT, and SFX. Stage 2 uses the optional `remotion-reels/` package for English animated captions, brand theme, hook banner, logo, progress bar, and optional waveform. If Remotion is not installed or cannot render, the app returns the FFmpeg base MP4 and a warning.
+
+To enable Stage 2 once, run `npm install` from `remotion-reels/`. Its Remotion packages are pinned to the same version. English captions use an English transcript or Faster-Whisper **Translate speech to English** output; Urdu originals remain available for transcript and speaker work. The project export is saved under app data at `projects/<project-id>/exports/`.
+
+For a quick offline check, choose an approved plan for imported local clips and click **Auto-Render Reel MP4** in Step 4. Set Caption Style to **Off** for the simplest test. FFmpeg and FFprobe must be available through the app's existing tool configuration. Remotion licensing depends on who uses it; review the [Remotion license requirements](https://www.remotion.dev/docs/license) for your use case.
 ## Visual analysis configuration
 
 Visual analysis uses the same backend-only key and defaults to `gpt-5.4-mini` with `OPENAI_VISION_DETAIL=low`. Set detail to `high` for closer visual reads. `VISUAL_FRAME_SAMPLE_EVERY` controls scene stride (default `1`), and `VISUAL_MAX_FRAMES` caps frame requests per asset (default `80`). Existing frame descriptions are reused when asset/model/detail/frame timestamp/path match. Costs are recorded per project: transcription uses estimated minutes; vision and planning use response token usage and configurable default rates in `.env.example`. These are estimates; billing may differ by model snapshot, cached tokens, image accounting, retries, and rate changes.
@@ -79,17 +86,17 @@ Focused backend checks cover persistent engine commands, dependency ordered oper
 Run `.\.venv\Scripts\python.exe backend\scripts\health_check.py` for FFmpeg/FFprobe, a no-generation OpenAI key check, CEP status, and a synthetic known-offset sync accuracy check.
 # Offline podcast rough cuts
 
-Set `OPENAI_TRANSCRIPTION_PROVIDER=faster-whisper` in the backend `.env` to use local word timestamps without `OPENAI_API_KEY`. Install it into the same Python environment used by the backend with `python -m pip install faster-whisper`. The speech model downloads on first use and is then cached locally. CPU uses the app defaults (`FASTER_WHISPER_DEVICE=cpu`, `FASTER_WHISPER_COMPUTE_TYPE=int8`). Python 3.14 support for native dependencies can vary by platform; use an environment with compatible wheels if the install fails.
+Use `OPENAI_TRANSCRIPTION_PROVIDER=faster-whisper` in `.env` for local word timestamps without `OPENAI_API_KEY`. Install it into the backend environment with `python -m pip install faster-whisper`. The `large-v3-turbo` model downloads on first use and is cached. Defaults are `FASTER_WHISPER_DEVICE=auto` and `FASTER_WHISPER_COMPUTE_TYPE=int8`; CUDA startup errors fall back to CPU int8. Set `TRANSCRIPTION_LANGUAGE=ur` for Urdu and Urdu-English audio. In Step 2A, choose **Keep spoken language** for `task=transcribe`, or **Translate speech to English** for `task=translate`; both retain word timestamps. Set `TRANSCRIPTION_LANGUAGE=en` when transcribing English directly.
 
-In Step 2A, choose **Separate mic tracks · RMS** when each speaker has their own imported audio-only microphone recording. FFmpeg creates temporary 8 kHz mono copies, uses RMS activity on the synchronized master timeline, and tags words `SPEAKER_00`, `SPEAKER_01`, etc. Keep the master recording selected as the audio source. The scratch copies are removed after attribution.
+In Step 2A, use the default **Single mixed master** mode for one recording containing multiple speakers. Choose **Separate mic tracks · RMS** only when each speaker has a separate audio-only microphone recording. FFmpeg creates temporary 8 kHz mono copies and uses RMS activity on the synchronized master timeline; the scratch copies are removed after attribution.
 
-**One mixed track · pyannote** is optional and lazy-loaded. It is not in `backend/requirements.txt` and is not imported unless selected. Install `pyannote.audio` into the backend environment, set `HF_TOKEN`, accept the selected Hugging Face model terms, and set `PYANNOTE_DIARIZATION_MODEL` if using a different model. Model weights download/cache on first use. If the optional package or model is unavailable, the UI job reports the reason and can be retried in multi-track mode.
+**Single mixed master diarization** is the default and works with 2, 3, or more speakers. It uses optional `pyannote.audio`; install it with `python -m pip install pyannote.audio`, set `HF_TOKEN` in `.env`, and accept the Hugging Face model terms. The model downloads/caches on first use and uses CUDA when available, with CPU fallback. If the package or token is missing, transcription still completes without speaker labels and rough cuts use the Wide camera.
 
 For a two-camera local conform:
 
 1. Import the external master audio plus both camera files and wait for Step 1 to finish.
 2. In Local Multi-Camera Sync, choose the external recording as Master audio and click **Analyze sync**. Review low-confidence or drift warnings and save any manual offsets.
-3. Step 2A is optional. If you have separate mic recordings, local faster-whisper can label them `SPEAKER_00`, `SPEAKER_01`; otherwise skip transcription and the rough-cut builder uses synced RMS windows or deterministic alternating speaker shots.
+3. Step 2A can transcribe the single mixed master and diarize any detected speakers with pyannote. If you have separate isolated mic recordings, select the secondary RMS mode instead. Without pyannote setup, the app still transcribes and safely cuts to Wide.
 4. In Offline camera switch, assign camera 1 and camera 2 to `SPEAKER_00` and `SPEAKER_01`; optionally assign a third wide camera to WIDE. Click **Build & conform rough cut**.
 5. In the Premiere CEP panel, connect to backend port 8008, select the Premiere project, authorize all source media, and choose a sequence preset with at least one video track per assigned camera plus one extra program track. The continuous synchronized camera layers use V1…Vn, switched program shots use V(n+1), and master-only audio is placed on A1. The execution job contains per-clip track, offset, and warning results.
 

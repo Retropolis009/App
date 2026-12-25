@@ -9,6 +9,7 @@ from app.engines.premiere_uxp import premiere_uxp_engine
 from app.engines.compiler import compile_plan
 from app.media.service import database, media_service
 from app.media.editing_plan_schema import EditingPlan
+from app.media.analysis import detect_silence
 from app.media.podcast_switch import switch_shots
 from app.media.speakers import alternating_speaker_windows, detect_speaker_windows
 
@@ -35,9 +36,17 @@ def _dispatch_next_operation(job_id: str) -> None:
         asset = database.get_asset(parameters["asset_id"])
         if not asset or not Path(asset["original_path"]).is_file():
             raise ValueError(f"Source media is missing or inaccessible: {asset['original_path'] if asset else parameters['asset_id']}")
-        parameters.update(premiere_project_id=status.get("project_guid"), source_path=asset["original_path"])
+        source_path = parameters.get("normalized_audio_path") or asset["original_path"]
+        if not Path(source_path).is_file():
+            raise ValueError(f"Normalized sync audio is missing or inaccessible: {source_path}")
+        parameters.update(premiere_project_id=status.get("project_guid"), source_path=source_path)
     elif operation["kind"] == "sequence_create":
         parameters.update(premiere_project_id=status.get("project_guid"), name=f"AI Edit {job['id'][:8]} — {parameters.get('title', 'Plan')}")
+        primary_asset_id = parameters.get("primary_camera_asset_id")
+        primary_asset = database.get_asset(primary_asset_id) if primary_asset_id else None
+        if not primary_asset or not Path(primary_asset["original_path"]).is_file():
+            raise ValueError("Premiere cannot create a footage-matched sequence because the plan has no accessible primary camera clip.")
+        parameters.update(primary_camera_source_path=primary_asset["original_path"])
     elif operation["kind"] == "clip_place":
         asset = database.get_asset(parameters["source_asset_id"])
         if not asset or not Path(asset["original_path"]).is_file():
@@ -46,10 +55,15 @@ def _dispatch_next_operation(job_id: str) -> None:
         sequence_id = (sequence_result or {}).get("sequence_id") or parameters.get("sequence_id") or status.get("active_sequence_id")
         if not sequence_id:
             raise ValueError("Premiere has no active sequence. Create or activate a sequence, then retry execution.")
-        parameters.update(premiere_project_id=status.get("project_guid"), source_path=asset["original_path"], sequence_id=sequence_id)
+        source_path = parameters.get("normalized_audio_path") if parameters.get("sync_master_audio") else None
+        source_path = source_path if source_path and Path(source_path).is_file() else asset["original_path"]
+        parameters.update(premiere_project_id=status.get("project_guid"), source_path=source_path, sequence_id=sequence_id, source_width=(asset.get("metadata") or {}).get("width"), source_height=(asset.get("metadata") or {}).get("height"))
         master_asset = database.get_asset(parameters.get("master_audio_asset_id")) if parameters.get("clear_master_audio_before_video") else None
         if master_asset and Path(master_asset["original_path"]).is_file():
-            parameters["master_audio_source_path"] = master_asset["original_path"]
+            saved_sync = media_service.get_sync(job["project_id"]) or {}
+            master_sync = next((row for row in saved_sync.get("clips", []) if row.get("asset_id") == master_asset["id"]), {})
+            normalized_master = master_sync.get("drift_corrected_audio_path") or master_sync.get("normalized_audio_path")
+            parameters["master_audio_source_path"] = normalized_master if normalized_master and Path(normalized_master).is_file() else master_asset["original_path"]
     elif operation["kind"] == "export":
         sequence_result = next((op["result"] for op in job["operations"] if op["kind"] == "sequence_create" and op["result"]), None)
         sequence_id = (sequence_result or {}).get("sequence_id") or parameters.get("sequence_id") or status.get("active_sequence_id")
@@ -70,7 +84,7 @@ def _fail_execution(job_id: str, error: str) -> None:
         db.execute("UPDATE execution_jobs SET status='failed',error=?,finished_at=?,updated_at=? WHERE id=?", (error[:1000], now, now, job_id))
 
 
-def _start_execution(revision_id: str, target_sequence_id: str | None = None, force_re_place: bool = False) -> dict[str, object]:
+def _start_execution(revision_id: str, target_sequence_id: str | None = None, force_re_place: bool = False, intro_asset_id: str | None = None, outro_asset_id: str | None = None) -> dict[str, object]:
     revision = database.get_editing_plan_revision(revision_id)
     if not revision: raise HTTPException(404, "Editing plan revision not found.")
     context = database.get_execution_plan_context(revision_id)
@@ -86,6 +100,20 @@ def _start_execution(revision_id: str, target_sequence_id: str | None = None, fo
         raise HTTPException(409, "Link this app project to the currently active Premiere project before execution.")
     source_ids = set(revision["plan"].get("source_asset_ids", []))
     source_ids.update(segment.get("source_asset_id") for segment in revision["plan"].get("segments", []) if segment.get("source_asset_id"))
+    optional_clips: dict[str, dict[str, Any]] = {}
+    for label, asset_id in (("intro", intro_asset_id), ("outro", outro_asset_id)):
+        if not asset_id:
+            continue
+        asset = database.get_asset(asset_id)
+        if not asset or not database.project_has_asset(context["project_id"], asset_id):
+            raise HTTPException(409, f"The selected {label} clip is not imported into this project.")
+        if asset["media_kind"] != "video":
+            raise HTTPException(422, f"Choose a video file for the {label} clip.")
+        duration = float((asset.get("metadata") or {}).get("duration") or 0)
+        if duration <= 0:
+            raise HTTPException(422, f"The selected {label} clip has no readable duration.")
+        source_ids.add(asset_id)
+        optional_clips[label] = {"asset_id": asset_id, "duration_seconds": duration}
     sync_result = media_service.get_sync(context["project_id"])
     synced_audio = None
     synced_cameras = []
@@ -94,7 +122,7 @@ def _start_execution(revision_id: str, target_sequence_id: str | None = None, fo
         master_asset = database.get_asset(master_id) if master_id else None
         master_sync = next((item for item in sync_result.get("clips", []) if item.get("asset_id") == master_id), None)
         if master_asset and master_asset["media_kind"] == "audio" and master_sync and not master_sync.get("manual_review_required"):
-            synced_audio = {"asset_id": master_id, "duration_seconds": float((master_asset.get("metadata") or {}).get("duration") or 0), "offset_seconds": float(master_sync.get("offset_seconds") or 0)}
+            synced_audio = {"asset_id": master_id, "duration_seconds": float((master_asset.get("metadata") or {}).get("duration") or 0), "offset_seconds": float(master_sync.get("offset_seconds") or 0), "normalized_audio_path": master_sync.get("drift_corrected_audio_path") or master_sync.get("normalized_audio_path")}
             source_ids.add(master_id)
         if revision["plan"].get("plan_title") == "Offline podcast rough cut":
             rows = {item["asset_id"]: item for item in sync_result.get("clips", [])}
@@ -124,9 +152,10 @@ def _start_execution(revision_id: str, target_sequence_id: str | None = None, fo
     sequences = {str(item.get("id") or item.get("sequenceID")): item for item in engine_status.get("sequences", []) if item.get("id") or item.get("sequenceID")}
     if target_sequence_id and target_sequence_id not in sequences:
         raise HTTPException(409, "The selected Premiere sequence is no longer available. Next: click Refresh Premiere status in the CEP panel and select a sequence again.")
-    create_sequence = "sequence_create" in capabilities and not target_sequence_id
+    active_sequence_id = engine_status.get("active_sequence_id")
+    create_sequence = "sequence_create" in capabilities and not target_sequence_id and not active_sequence_id
     include_export = "export" in capabilities
-    selected_sequence_id = target_sequence_id or engine_status.get("active_sequence_id") or (next(iter(sequences), None) if sequences else None)
+    selected_sequence_id = target_sequence_id or active_sequence_id or (None if create_sequence else (next(iter(sequences), None) if sequences else None))
     if not create_sequence and not selected_sequence_id:
         raise HTTPException(409, "Premiere has no usable target sequence. The CEP heartbeat returned no active sequence and no available sequences. Open a sequence in Premiere or select one in the target-sequence list, then click Refresh Premiere status in the CEP panel.")
     selected_sequence = sequences.get(str(selected_sequence_id), {})
@@ -138,7 +167,10 @@ def _start_execution(revision_id: str, target_sequence_id: str | None = None, fo
         raise HTTPException(409, "The connected Premiere panel does not support clip_place, so this plan cannot conform clips.")
     include_vertical_reframe = "vertical_reframe" in capabilities
     supported = {kind for kind in ("media_import", "sequence_create", "clip_place", "export", "vertical_reframe") if kind in capabilities}
-    operations = compile_plan(revision["plan"], synced_audio, synced_cameras, create_sequence=create_sequence, include_export=include_export, include_vertical_reframe=include_vertical_reframe, force_re_place=force_re_place, target_sequence_id=selected_sequence_id)
+    primary_camera_asset_id = next((asset_id for asset_id in revision["plan"].get("source_asset_ids", []) if (database.get_asset(asset_id) or {}).get("media_kind") == "video"), None)
+    if primary_camera_asset_id is None:
+        primary_camera_asset_id = next((segment.get("source_asset_id") for segment in revision["plan"].get("segments", []) if (database.get_asset(segment.get("source_asset_id")) or {}).get("media_kind") == "video"), None)
+    operations = compile_plan(revision["plan"], synced_audio, synced_cameras, create_sequence=create_sequence, include_export=include_export, include_vertical_reframe=include_vertical_reframe, force_re_place=force_re_place, target_sequence_id=selected_sequence_id, primary_camera_asset_id=primary_camera_asset_id, intro_clip=optional_clips.get("intro"), outro_clip=optional_clips.get("outro"))
     # Optional operations must never reach execution preflight without explicit panel support.
     # Keep this guard here as well as in compile_plan so force re-place follows the same rule.
     if "vertical_reframe" not in capabilities:
@@ -160,7 +192,7 @@ def _start_execution(revision_id: str, target_sequence_id: str | None = None, fo
 
 class PodcastRoughCutRequest(BaseModel):
     master_audio_asset_id: str
-    camera_roles: dict[str, Literal["SPEAKER_00", "SPEAKER_01", "WIDE", "UNASSIGNED"]]
+    camera_roles: dict[str, str]
     minimum_shot_seconds: float = Field(default=2.5, ge=0.5, le=10)
     hold_seconds: float = Field(default=0.8, ge=0, le=5)
     pause_wide_seconds: float = Field(default=2.0, ge=0.5, le=30)
@@ -199,7 +231,17 @@ def create_podcast_rough_cut(project_id: str, body: PodcastRoughCutRequest) -> d
         sync_rows_for_audio = {item["asset_id"]: item for item in sync.get("clips", [])}
         microphone_assets = [asset for asset in assets.values() if asset["media_kind"] == "audio" and asset["id"] != body.master_audio_asset_id]
         track_candidates: list[dict[str, Any]] = []
-        if len(microphone_assets) >= 2:
+        single_master_without_labels = not labeled_segments and len(microphone_assets) < 2
+        if single_master_without_labels:
+            wide_camera_id = next((asset_id for asset_id, role in roles.items() if role == "WIDE"), None)
+            if wide_camera_id is None:
+                wide_camera_id = next(iter(videos), None)
+            if wide_camera_id:
+                roles[wide_camera_id] = "WIDE"
+                cameras = [asset_id for asset_id, role in roles.items() if role != "UNASSIGNED"]
+            speaker_segments = [{"speaker_id": "WIDE", "start_seconds": 0.0, "end_seconds": end}]
+            warnings.append("Single-file speaker labels are unavailable; using the wide camera for the full cut.")
+        elif len(microphone_assets) >= 2:
             for index, asset in enumerate(microphone_assets):
                 offset = float(sync_rows_for_audio.get(asset["id"], {}).get("offset_seconds") or 0.0)
                 speaker_id = speaker_roles[index % len(speaker_roles)] if speaker_roles else f"SPEAKER_{index:02d}"
@@ -228,6 +270,12 @@ def create_podcast_rough_cut(project_id: str, body: PodcastRoughCutRequest) -> d
                 warnings.append("No usable isolated audio tracks were available; using deterministic 8-second alternating speaker shots.")
     if end <= 0:
         raise HTTPException(409, "Could not determine the synced master audio duration.")
+    if body.tighten_pauses and not silence:
+        master_duration = float((assets[body.master_audio_asset_id].get("metadata") or {}).get("duration") or end)
+        try:
+            silence = detect_silence(Path(assets[body.master_audio_asset_id]["original_path"]), master_duration)["silence_intervals"]
+        except (RuntimeError, OSError, ValueError) as error:
+            warnings.append(f"Local FFmpeg pause detection could not run ({error}); the rough cut was built without removing detected pauses.")
     shots = switch_shots(speaker_segments, roles, silence_intervals=silence, minimum_shot_seconds=body.minimum_shot_seconds, hold_seconds=body.hold_seconds, pause_wide_seconds=body.pause_wide_seconds, target_end_seconds=end, tighten_silences=body.tighten_pauses, pause_padding_seconds=body.pause_padding_seconds)
     output_end = max((float(shot["end_seconds"]) for shot in shots), default=end)
     sync_rows = {item["asset_id"]: item for item in sync.get("clips", [])}
@@ -323,6 +371,8 @@ class ExecutePlanRequest(BaseModel):
     target_sequence_id: str | None = Field(default=None, max_length=100)
     force_replace: bool = False
     force_re_place: bool = False
+    intro_asset_id: str | None = Field(default=None, max_length=100)
+    outro_asset_id: str | None = Field(default=None, max_length=100)
 
 
 @router.get("/status")
@@ -357,7 +407,7 @@ def heartbeat(body: HeartbeatRequest) -> dict[str, object]:
 
 @router.post("/plans/{revision_id}/execute")
 def execute_plan(revision_id: str, body: ExecutePlanRequest | None = None) -> dict[str, object]:
-    try: return _start_execution(revision_id, body.target_sequence_id if body else None, bool(body and (body.force_replace or body.force_re_place)))
+    try: return _start_execution(revision_id, body.target_sequence_id if body else None, bool(body and (body.force_replace or body.force_re_place)), body.intro_asset_id if body else None, body.outro_asset_id if body else None)
     except (ValueError, EngineUnavailable) as error: raise HTTPException(409, str(error)) from error
 
 

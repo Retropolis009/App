@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import logging
 import os
 import tempfile
 import wave
@@ -11,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from app.media.analysis import run_ffmpeg
+
+logger = logging.getLogger(__name__)
 
 
 def diarize_multitrack(words: list[dict[str, Any]], tracks: list[dict[str, Any]], *, window_seconds: float = 0.12) -> list[dict[str, Any]]:
@@ -72,7 +75,30 @@ def diarize_pyannote(words: list[dict[str, Any]], audio_path: Path) -> list[dict
     if not token:
         raise RuntimeError("Single-track pyannote diarization needs HF_TOKEN and an accepted local model license. Multi-track mode works without a token.")
     pipeline = Pipeline.from_pretrained(os.getenv("PYANNOTE_DIARIZATION_MODEL", "pyannote/speaker-diarization-3.1"), token=token)
-    diarization = pipeline(str(audio_path))
+    device = "cpu"
+    try:
+        import torch
+        if torch.cuda.is_available():
+            pipeline.to(torch.device("cuda"))
+            device = "cuda"
+        else:
+            pipeline.to(torch.device("cpu"))
+    except Exception as error:
+        logger.warning("Speaker-diarization GPU setup failed; continuing on CPU. Details: %s", error)
+        try:
+            import torch
+            pipeline.to(torch.device("cpu"))
+        except Exception:
+            pass
+    try:
+        diarization = pipeline(str(audio_path))
+    except Exception as error:
+        if device != "cuda":
+            raise
+        logger.warning("Speaker diarization failed on GPU; retrying on CPU. Details: %s", error)
+        import torch
+        pipeline.to(torch.device("cpu"))
+        diarization = pipeline(str(audio_path))
     turns = list(diarization.itertracks(yield_label=True))
     for word in words:
         start, end = float(word["start_seconds"]), float(word["end_seconds"])

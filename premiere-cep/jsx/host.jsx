@@ -437,7 +437,7 @@ if (typeof AIVideoCEP === "undefined") {
       activeFields = rawSequenceFields(resolvedActiveSequence);
       if (project.sequences) capabilities.push("sequence_list");
       if (typeof project.importFiles === "function" && project.rootItem) capabilities.push("media_import");
-      if (typeof project.createNewSequenceFromPreset === "function") capabilities.push("sequence_create");
+      if (typeof project.createNewSequenceFromClips === "function" || typeof project.createNewSequenceFromPreset === "function") capabilities.push("sequence_create");
       if (project.sequences) capabilities.push("clip_place");
       capabilities.push("export");
       return {
@@ -503,30 +503,87 @@ if (typeof AIVideoCEP === "undefined") {
       var presetPath = params.preset_path;
       var presetFile;
       var created;
+      var primaryItems;
+      var sequenceCollection;
+      var tracksCreated = [];
+      var requiredVideo = Math.max(1, Number(params.required_video_tracks || 1));
+      var requiredAudio = Math.max(1, Number(params.required_audio_tracks || 1));
+      var videoIndex;
+      var audioIndex;
+      var addError = "";
       if (typeof name !== "string" || !trimString(name) || name.length > 100) {
         throw new Error("A valid sequence name is required.");
       }
       if (findSequenceByName(project, name)) {
         throw new Error("A sequence with this name already exists; duplicate creation was prevented.");
       }
-      if (typeof presetPath !== "string" || !presetPath) {
-        throw new Error("Choose a Premiere sequence preset (.sqpreset) in the CEP panel first.");
+      if (typeof presetPath === "string" && presetPath) {
+        presetFile = new File(presetPath);
+        if (!presetFile.exists) throw new Error("Selected sequence preset file was not found: " + presetPath);
+        project.createNewSequenceFromPreset(name, presetFile.fsName);
+      } else {
+        if (typeof project.createNewSequenceFromClips !== "function") {
+          throw new Error("This Premiere version cannot create a sequence from footage through ExtendScript. Create a sequence manually from the primary camera clip, then select it in ThePodProduction.");
+        }
+        if (typeof params.primary_camera_source_path !== "string" || !params.primary_camera_source_path) throw new Error("Automatic sequence creation needs an accessible primary camera clip.");
+        primaryItems = findProjectItemsByPath(project.rootItem, params.primary_camera_source_path, []);
+        if (!primaryItems.length) throw new Error("The primary camera clip was not imported into the Premiere project before automatic sequence creation.");
+        var sequenceCreated = project.createNewSequenceFromClips(name, [primaryItems[0]], project.rootItem);
+        if (!sequenceCreated) throw new Error("Premiere declined to create a sequence from the primary camera clip.");
+        created = sequenceCreated;
       }
-      presetFile = new File(presetPath);
-      if (!presetFile.exists) {
-        throw new Error("Selected sequence preset file was not found: " + presetPath);
-      }
-      project.createNewSequenceFromPreset(name, presetFile.fsName);
-      created = findSequenceByName(project, name);
+      created = created || findSequenceByName(project, name);
       if (!created || !created.sequenceID) {
         throw new Error("Premiere did not create the requested sequence.");
       }
+      function clearSeedClips(sequence) {
+        var groups = [sequence.videoTracks, sequence.audioTracks];
+        var groupIndex;
+        var trackIndex;
+        var clipIndex;
+        var track;
+        var item;
+        for (groupIndex = 0; groupIndex < groups.length; groupIndex += 1) {
+          for (trackIndex = 0; groups[groupIndex] && trackIndex < groups[groupIndex].numTracks; trackIndex += 1) {
+            track = groups[groupIndex][trackIndex];
+            for (clipIndex = track && track.clips ? track.clips.numItems - 1 : -1; clipIndex >= 0; clipIndex -= 1) {
+              item = track.clips[clipIndex];
+              if (!item || typeof item.remove !== "function") throw new Error("Premiere created a footage-matched sequence but ExtendScript could not clear its seed clip safely. Remove the initial clip manually before retrying.");
+              item.remove(false, false);
+            }
+          }
+        }
+      }
+      if (!presetPath) clearSeedClips(created);
+      function ensureTrackCount(collection, required, kind) {
+        var tries = 0;
+        while (collection && collection.numTracks < required && tries < required + 2) {
+          try {
+            if (typeof collection.add === "function") collection.add();
+            else if (typeof collection.addTrack === "function") collection.addTrack();
+            else break;
+          } catch (trackError) { addError = errorMessage(trackError); break; }
+          tries += 1;
+        }
+        if (!collection || collection.numTracks < required) {
+          throw new Error("Premiere created sequence '" + name + "' from the primary camera clip, but it has " + (collection ? collection.numTracks : 0) + " " + kind + " tracks and needs " + required + ". Premiere Pro 2023 ExtendScript did not expose a working track-add method" + (addError ? " (" + addError + ")" : "") + ". Add the missing " + kind + " tracks in Premiere, then retry using this sequence.");
+        }
+      }
+      sequenceCollection = created;
+      var videoBefore = created.videoTracks ? created.videoTracks.numTracks : 0;
+      var audioBefore = created.audioTracks ? created.audioTracks.numTracks : 0;
+      ensureTrackCount(created.videoTracks, requiredVideo, "video");
+      ensureTrackCount(created.audioTracks, requiredAudio, "audio");
+      for (videoIndex = videoBefore; videoIndex < created.videoTracks.numTracks; videoIndex += 1) tracksCreated.push("V" + (videoIndex + 1));
+      for (audioIndex = audioBefore; audioIndex < created.audioTracks.numTracks; audioIndex += 1) tracksCreated.push("A" + (audioIndex + 1));
       return {
         sequence_id: String(created.sequenceID),
         name: String(created.name),
         video_tracks_available: created.videoTracks ? created.videoTracks.numTracks : 0,
         audio_tracks_available: created.audioTracks ? created.audioTracks.numTracks : 0,
-        tracks_created: []
+        tracks_created: tracksCreated,
+        created_from_primary_camera: !presetPath,
+        note: "Sequence dimensions and frame rate match the primary camera clip."
       };
     }
 
@@ -553,6 +610,10 @@ if (typeof AIVideoCEP === "undefined") {
       var clipItem;
       var previousAudioCounts = [];
       var existingTrackClip;
+      var scaleWarning = "";
+      var sequenceSettings = null;
+      var needsScale = false;
+      var projectItemScaleApplied = false;
 
       if (!sequenceId || typeof segmentId !== "string") {
         throw new Error("A target sequence and segment ID are required.");
@@ -572,6 +633,16 @@ if (typeof AIVideoCEP === "undefined") {
         throw new Error("Source media was not found in the Premiere project; import it before placement.");
       }
       projectItem = items[0];
+      if (videoTrackIndex >= 0 && params.source_width && params.source_height) {
+        try {
+          sequenceSettings = typeof sequence.getSettings === "function" ? sequence.getSettings() : null;
+          needsScale = Boolean(sequenceSettings && ((Number(sequenceSettings.videoFrameWidth) && Number(sequenceSettings.videoFrameWidth) !== Number(params.source_width)) || (Number(sequenceSettings.videoFrameHeight) && Number(sequenceSettings.videoFrameHeight) !== Number(params.source_height))));
+        } catch (_scaleCheckError) {}
+      }
+      if (needsScale && typeof projectItem.setScaleToFrameSize === "function") {
+        try { projectItem.setScaleToFrameSize(); projectItemScaleApplied = true; }
+        catch (projectItemScaleError) { scaleWarning = "Premiere could not enable Set to Frame Size on the source item: " + errorMessage(projectItemScaleError); }
+      }
 
       /* Clear previous in/out points first so shrinking/moving a reused clip cannot clamp. */
       try { projectItem.clearInPoint(4); } catch (_e1) {}
@@ -605,7 +676,13 @@ if (typeof AIVideoCEP === "undefined") {
       }
       var forceRePlace = params.force_re_place === true || params.force_replace === true;
       if (existingTrackClip && !forceRePlace) {
-        return { segment_id: segmentId, sequence_id: String(sequenceId), project_item_id: String(projectItem.nodeId || ""), timeline_start_seconds: timelineStart, track_label: videoTrack ? "V" + (videoTrackIndex + 1) : "A" + (audioTrackIndex + 1), confirmed: true, already_present: true, skipped_existing: true };
+        if (needsScale && typeof existingTrackClip.setScaleToFrameSize === "function") {
+          try { existingTrackClip.setScaleToFrameSize(); }
+          catch (existingScaleError) { scaleWarning = "Existing mixed-resolution clip remains placed, but Set to Frame Size failed: " + errorMessage(existingScaleError); }
+        } else if (needsScale) {
+          scaleWarning = "Existing mixed-resolution clip remains placed, but this Premiere ExtendScript TrackItem does not expose setScaleToFrameSize().";
+        }
+        return { segment_id: segmentId, sequence_id: String(sequenceId), project_item_id: String(projectItem.nodeId || ""), timeline_start_seconds: timelineStart, track_label: videoTrack ? "V" + (videoTrackIndex + 1) : "A" + (audioTrackIndex + 1), confirmed: true, already_present: true, skipped_existing: true, scale_warning: scaleWarning };
       }
       if (forceRePlace) {
         removeMatchingClips(targetTrack, projectItem.nodeId, timelineStart);
@@ -651,6 +728,13 @@ if (typeof AIVideoCEP === "undefined") {
         throw new Error("Premiere executed insertClip but the expected timeline clip could not be confirmed.");
       }
 
+      if (needsScale && !projectItemScaleApplied && clip && typeof clip.setScaleToFrameSize === "function") {
+        try { clip.setScaleToFrameSize(); }
+        catch (scaleError) { scaleWarning = "Mixed-resolution clip was placed, but Premiere could not apply Set to Frame Size: " + errorMessage(scaleError); }
+      } else if (needsScale && !projectItemScaleApplied) {
+        scaleWarning = "Mixed-resolution clip was placed, but this Premiere ExtendScript TrackItem does not expose setScaleToFrameSize(); apply Set to Frame Size to this clip manually.";
+      }
+
       return {
         segment_id: segmentId,
         sequence_id: String(sequenceId),
@@ -663,6 +747,7 @@ if (typeof AIVideoCEP === "undefined") {
         audio_track_index: videoTrack ? null : audioTrackIndex,
         applied_sync_offset_seconds: Number(params.sync_offset_seconds || 0),
         warnings: params.sync_warning ? [String(params.sync_warning)] : [],
+        scale_warning: scaleWarning,
         confirmed: true
       };
     }
