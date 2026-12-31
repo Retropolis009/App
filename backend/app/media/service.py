@@ -1,6 +1,7 @@
 import os
 import json
 import logging
+import shutil
 import threading
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,7 @@ from app.media.editing_plan_pipeline import build_media_context, generate_valid_
 from app.media.editing_plan_provider import OpenAIEditingPlanProvider
 from app.media.speakers import diarize_multitrack, diarize_pyannote
 from app.storage.database import Database
-from app.config import FASTER_WHISPER_TASK
+from app.config import FASTER_WHISPER_TASK, START_FRESH_ON_LAUNCH
 
 VIDEO = {".mp4", ".mov", ".mxf", ".avi", ".m4v", ".mkv", ".webm", ".mpg", ".mpeg", ".wmv"}
 AUDIO = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".wma", ".aiff"}
@@ -74,7 +75,29 @@ class MediaService:
 
     def get_sync(self, project_id: str) -> dict[str, Any] | None:
         path = self.sync_dir / f"{project_id}.json"
-        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+        if not path.is_file():
+            return None
+        try:
+            result = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            path.unlink(missing_ok=True)
+            return None
+        assets = {item["id"]: item for item in self.db.list_media(project_id)}
+        master_id = result.get("master_asset_id")
+        master = assets.get(master_id)
+        if not master or not (master.get("metadata") or {}).get("has_audio"):
+            path.unlink(missing_ok=True)
+            return None
+        original_clips = result.get("clips") if isinstance(result.get("clips"), list) else []
+        clips = [clip for clip in original_clips if isinstance(clip, dict) and clip.get("asset_id") in assets]
+        if len(clips) != len(original_clips):
+            result["clips"] = clips
+            stale_note = "Stale sync rows for media removed from this project were cleared. Run Analyze sync to refresh offsets."
+            existing_warning = str(result.get("warning") or "").strip()
+            if stale_note not in existing_warning:
+                result["warning"] = f"{existing_warning} {stale_note}".strip()
+            self.save_sync(project_id, result)
+        return result
 
     def save_sync(self, project_id: str, result: dict[str, Any]) -> None:
         self.sync_dir.mkdir(parents=True, exist_ok=True)
@@ -82,6 +105,23 @@ class MediaService:
         temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.replace(path)
+
+    def clear_generated_workspace_cache(self, protected_source_paths: list[str] | None = None) -> None:
+        """Remove generated workspace caches while preserving projects/exports and source files."""
+        root = self.storage.resolve()
+        protected = [Path(path).resolve(strict=False) for path in (protected_source_paths or [])]
+        for name in ("thumbnails", "analysis", "sync", "diarization", "usage"):
+            target = self.storage / name
+            if target.parent.resolve() != root:
+                continue
+            resolved_target = target.resolve(strict=False)
+            if any(source == resolved_target or resolved_target in source.parents for source in protected):
+                logger.warning("Preserved generated cache folder containing an imported source file: %s", target)
+                continue
+            if target.is_symlink():
+                target.unlink(missing_ok=True)
+            elif target.is_dir():
+                shutil.rmtree(target)
 
     def import_paths(self, project_id: str, paths: list[str]) -> dict[str, Any]:
         if not self.db.get_project(project_id): raise ValueError("Project not found.")
@@ -225,14 +265,10 @@ class MediaService:
             task = "transcribe"
         (self.diarization_dir / f"{project_id}-{asset_id}.json").write_text(json.dumps({"mode": mode, "task": task}), encoding="utf-8")
         existing = self.db.get_transcript(project_id, asset_id)
-        if existing and existing["status"] == "completed" and (existing.get("audio_analysis") or {}).get("transcription_task", "transcribe") == task and (existing.get("audio_analysis") or {}).get("diarization_mode", "multi_track") == mode:
-            job, _ = self.db.create_or_get_job(project_id, asset_id, "transcription")
-            return {"transcript": existing, "job": job, "already_completed": True}
         if existing and existing["status"] == "completed":
             job = self.db.create_job(project_id, asset_id, "transcription")
-            created = True
         else:
-            job, created = self.db.create_or_get_job(project_id, asset_id, "transcription")
+            job, _ = self.db.create_or_get_job(project_id, asset_id, "transcription")
         if job["status"] == "queued":
             self.db.set_transcript_state(project_id, asset_id, provider.name, provider.model, "queued")
             self._schedule(job["id"])
@@ -479,6 +515,9 @@ class MediaService:
 data_dir = Path(os.getenv("VIDEO_APP_DATA_DIR", str(Path.home() / ".ai-video-automation")))
 database = Database(data_dir)
 database.initialize()
-database.ensure_default_project()
 media_service = MediaService(database, data_dir)
+if START_FRESH_ON_LAUNCH:
+    protected_sources = database.reset_workspace()
+    media_service.clear_generated_workspace_cache(protected_sources)
+database.ensure_default_project()
 for _job_id in database.recover_interrupted_jobs(): media_service._schedule(_job_id)

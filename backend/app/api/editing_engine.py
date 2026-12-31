@@ -165,20 +165,18 @@ def _start_execution(revision_id: str, target_sequence_id: str | None = None, fo
         raise HTTPException(409, "The connected Premiere panel does not support media_import, which this plan needs before placing clips.")
     if "clip_place" not in capabilities:
         raise HTTPException(409, "The connected Premiere panel does not support clip_place, so this plan cannot conform clips.")
-    include_vertical_reframe = "vertical_reframe" in capabilities
-    supported = {kind for kind in ("media_import", "sequence_create", "clip_place", "export", "vertical_reframe") if kind in capabilities}
+    include_vertical_reframe = True
+    supported = capabilities.intersection({"media_import", "sequence_create", "clip_place", "export", "captions", "text_overlay", "b_roll_place", "transition", "audio_adjust", "silence_removal", "clip_rearrange", "vertical_reframe"})
     primary_camera_asset_id = next((asset_id for asset_id in revision["plan"].get("source_asset_ids", []) if (database.get_asset(asset_id) or {}).get("media_kind") == "video"), None)
     if primary_camera_asset_id is None:
         primary_camera_asset_id = next((segment.get("source_asset_id") for segment in revision["plan"].get("segments", []) if (database.get_asset(segment.get("source_asset_id")) or {}).get("media_kind") == "video"), None)
-    operations = compile_plan(revision["plan"], synced_audio, synced_cameras, create_sequence=create_sequence, include_export=include_export, include_vertical_reframe=include_vertical_reframe, force_re_place=force_re_place, target_sequence_id=selected_sequence_id, primary_camera_asset_id=primary_camera_asset_id, intro_clip=optional_clips.get("intro"), outro_clip=optional_clips.get("outro"))
-    # Optional operations must never reach execution preflight without explicit panel support.
-    # Keep this guard here as well as in compile_plan so force re-place follows the same rule.
-    if "vertical_reframe" not in capabilities:
-        operations = [operation for operation in operations if operation.get("kind") != "vertical_reframe"]
-    job = database.create_execution_job(revision_id, revision["revision"], operations, supported)
+    skipped_warnings: list[str] = []
+    if not include_export:
+        skipped_warnings.append("Premiere export was skipped because this CEP panel does not advertise export support.")
+    operations = compile_plan(revision["plan"], synced_audio, synced_cameras, create_sequence=create_sequence, include_export=include_export, include_vertical_reframe=include_vertical_reframe, force_re_place=force_re_place, target_sequence_id=selected_sequence_id, primary_camera_asset_id=primary_camera_asset_id, intro_clip=optional_clips.get("intro"), outro_clip=optional_clips.get("outro"), supported_kinds=capabilities, warnings=skipped_warnings)
+    job = database.create_execution_job(revision_id, revision["revision"], operations, supported, skipped_warnings)
     skipped = "Export skipped because the connected Premiere panel does not advertise export." if not include_export else ""
-    if revision["plan"].get("interpretation", {}).get("aspect_ratio") == "9:16" and not include_vertical_reframe:
-        skipped = " ".join(part for part in (skipped, "Vertical reframe skipped because this CEP panel does not advertise that optional operation.") if part)
+    skipped = " ".join(part for part in (skipped, *job.get("warnings", [])) if part)
     target = f"Using Premiere sequence {selected_sequence.get('name') or engine_status.get('active_sequence_name') or selected_sequence_id}." if not create_sequence else "A new Premiere sequence will be created."
     job["readiness"] = {"ready": job["status"] == "queued", "reason": job.get("error") or " ".join(item for item in (target, skipped, "Supported operations will run in dependency order.") if item), "supported_operations": sorted(supported)}
     if job["status"] == "queued":

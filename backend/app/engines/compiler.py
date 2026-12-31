@@ -3,11 +3,15 @@ from typing import Any
 from uuid import uuid4
 
 
-def compile_plan(plan: dict[str, Any], synced_audio: dict[str, Any] | None = None, synced_cameras: list[dict[str, Any]] | None = None, *, create_sequence: bool = True, include_export: bool = True, include_vertical_reframe: bool = True, force_re_place: bool = False, target_sequence_id: str | None = None, primary_camera_asset_id: str | None = None, intro_clip: dict[str, Any] | None = None, outro_clip: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+def compile_plan(plan: dict[str, Any], synced_audio: dict[str, Any] | None = None, synced_cameras: list[dict[str, Any]] | None = None, *, create_sequence: bool = True, include_export: bool = True, include_vertical_reframe: bool = True, force_re_place: bool = False, target_sequence_id: str | None = None, primary_camera_asset_id: str | None = None, intro_clip: dict[str, Any] | None = None, outro_clip: dict[str, Any] | None = None, supported_kinds: set[str] | None = None, warnings: list[str] | None = None) -> list[dict[str, Any]]:
     operations: list[dict[str, Any]] = []
     master_audio_operations: list[dict[str, Any]] = []
+    skipped_kinds: set[str] = set()
 
     def add(kind: str, parameters: dict[str, Any], refs: list[str] | None = None) -> str:
+        if supported_kinds is not None and kind not in supported_kinds:
+            skipped_kinds.add(kind)
+            return ""
         op_id = str(uuid4())
         operations.append({"id": op_id, "schema_version": "1.0", "kind": kind,
                            "parameters": parameters, "dependencies": [operations[-1]["id"]] if operations else [],
@@ -118,4 +122,16 @@ def compile_plan(plan: dict[str, Any], synced_audio: dict[str, Any] | None = Non
     if include_vertical_reframe and plan.get("interpretation", {}).get("aspect_ratio") == "9:16": add("vertical_reframe", {"aspect_ratio": "9:16", "optional": True})
     if include_export:
         add("export", {"settings": plan.get("export_settings", {})})
+    if warnings is not None:
+        labels = {
+            "captions": "Premiere captions were skipped because this CEP panel does not support caption operations.",
+            "text_overlay": "Text overlays were skipped because this CEP panel does not support text overlay operations.",
+            "b_roll_place": "B-roll placement was skipped because this CEP panel does not support B-roll operations.",
+            "transition": "Transitions were skipped because this CEP panel does not support transition operations.",
+            "audio_adjust": "Per-segment audio adjustments were skipped because this CEP panel does not support audio adjustment operations.",
+            "silence_removal": "Silence removal was skipped because this CEP panel does not support silence removal operations.",
+            "clip_rearrange": "Clip rearrangement was skipped because this CEP panel does not support rearrangement operations.",
+            "vertical_reframe": "Vertical reframing was skipped because this CEP panel does not support vertical reframing operations.",
+        }
+        warnings.extend(labels.get(kind, f"{kind.replace('_', ' ').capitalize()} was skipped because this CEP panel does not support it.") for kind in sorted(skipped_kinds))
     return operations

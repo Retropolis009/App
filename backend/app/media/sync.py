@@ -109,7 +109,7 @@ def analyze_sync(assets: list[dict[str, Any]], master_asset_id: str, *, max_sear
     if master_asset_id not in by_id:
         raise ValueError("Choose a master audio asset from this project.")
     probed = {asset_id: _probe(Path(asset["original_path"])) for asset_id, asset in by_id.items()}
-    normalized_paths = {asset_id: normalize_audio_48k(Path(asset["original_path"]), cache_dir) for asset_id, info in probed.items() if info.get("has_audio")}
+    normalized_paths = {asset_id: normalize_audio_48k(Path(by_id[asset_id]["original_path"]), cache_dir) for asset_id, info in probed.items() if info.get("has_audio")}
     master = by_id[master_asset_id]
     master_info = probed[master_asset_id]
     if not master_info.get("has_audio"):
@@ -144,9 +144,39 @@ def analyze_sync(assets: list[dict[str, Any]], master_asset_id: str, *, max_sear
         confidence = float(np.median([confidences[index] for index in good])) if good else 0.0
         start_offset, end_offset = (offsets[good[0]], offsets[good[-1]]) if len(good) > 1 else (average_offset, average_offset)
         elapsed = targets[good[-1]] - targets[good[0]] if len(good) > 1 else 0.0
-        drift = ((end_offset - start_offset) / elapsed * 1_000_000) if elapsed > 0 else 0.0
+        raw_drift = ((end_offset - start_offset) / elapsed * 1_000_000) if elapsed > 0 else 0.0
+        raw_drift_ms_per_hour = raw_drift * 3.6
         fps = info.get("average_fps") or info.get("nominal_fps") or project_fps
-        drift_warning = abs(drift) > 50
-        corrected_path = normalize_audio_48k(normalized_paths[asset_id], cache_dir, drift) if correct_drift and drift_warning else None
-        clips.append({**base, "offset_seconds": average_offset, "offset_ms": average_offset * 1000 if average_offset is not None else None, "offset_frames": average_offset * fps if average_offset is not None else None, "confidence": confidence, "drift_ppm": drift, "drift_ms_per_hour": drift * 3.6, "manual_review_required": confidence < 0.25 or average_offset is None, "drift_warning": drift_warning, "drift_corrected_audio_path": str(corrected_path) if corrected_path else None, "drift_correction_applied_to_original": False, "samples": [{"master_time_seconds": targets[index], "offset_seconds": offsets[index], "confidence": confidences[index]} for index in good]})
+        low_confidence = confidence < 0.20 or average_offset is None
+        impossible_drift = abs(raw_drift_ms_per_hour) > 5000.0
+        drift_invalid = low_confidence or impossible_drift
+        drift = None if drift_invalid else raw_drift
+        drift_ms_per_hour = None if drift_invalid else raw_drift_ms_per_hour
+        drift_warning = drift_invalid or (drift is not None and abs(drift) > 50)
+        unreliable_reason = (
+            "Could not reliably match audio — check that both files are from the same take, or use embedded video audio."
+            if drift_invalid
+            else None
+        )
+        corrected_path = (
+            normalize_audio_48k(normalized_paths[asset_id], cache_dir, drift)
+            if correct_drift and not drift_invalid and drift is not None and abs(drift) > 50
+            else None
+        )
+        clips.append({
+            **base,
+            "offset_seconds": average_offset,
+            "offset_ms": average_offset * 1000 if average_offset is not None else None,
+            "offset_frames": average_offset * fps if average_offset is not None else None,
+            "confidence": confidence,
+            "drift_ppm": drift,
+            "drift_ms_per_hour": drift_ms_per_hour,
+            "drift_invalid": drift_invalid,
+            "manual_review_required": confidence < 0.25 or average_offset is None or drift_invalid,
+            "drift_warning": drift_warning,
+            "reason": unreliable_reason,
+            "drift_corrected_audio_path": str(corrected_path) if corrected_path else None,
+            "drift_correction_applied_to_original": False,
+            "samples": [{"master_time_seconds": targets[index], "offset_seconds": offsets[index], "confidence": confidences[index]} for index in good],
+        })
     return {"master_asset_id": master_asset_id, "sample_rate_hz": SAMPLE_RATE, "method": "offline normalized FFT cross-correlation", "max_search_seconds": max_search_seconds, "clips": clips, "warning": "Offsets are proposals. Review low-confidence clips manually before using them in an edit."}

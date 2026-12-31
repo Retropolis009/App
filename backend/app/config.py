@@ -28,6 +28,8 @@ FASTER_WHISPER_COMPUTE_TYPE = os.getenv("FASTER_WHISPER_COMPUTE_TYPE", "int8").s
 FASTER_WHISPER_TASK = os.getenv("FASTER_WHISPER_TASK", "transcribe").strip().lower()
 TRANSCRIPTION_LANGUAGE = os.getenv("TRANSCRIPTION_LANGUAGE", "ur").strip()
 HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
+START_FRESH_ON_LAUNCH = os.getenv("START_FRESH_ON_LAUNCH", "true").strip().lower() in {"1", "true", "yes", "on"}
+REEL_OUTPUT_DIR = os.getenv("REEL_OUTPUT_DIR", "").strip()
 
 
 def setting(name: str, default: str) -> str:

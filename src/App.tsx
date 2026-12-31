@@ -84,11 +84,43 @@ export function App() {
   const [activeStep, setActiveStep] = useState<1 | 2 | 3 | 4 | 5>(1);
   const [step3Tab, setStep3Tab] = useState<"transcript" | "prompt">("transcript");
   const [autoAdvance, setAutoAdvance] = useState(() => localStorage.getItem("thepod-auto-advance") !== "false");
+  const [workspaceResetBusy, setWorkspaceResetBusy] = useState(false);
+  const [workspaceResetError, setWorkspaceResetError] = useState("");
+  const freshStartChecked = useRef(false);
   const [stepSuccess, setStepSuccess] = useState(false);
   const [nextBuffered, setNextBuffered] = useState(false);
   const nextBufferTimer = useRef<number | null>(null);
   const executionLock = useRef(false);
   const settingsDrawerRef = useRef<HTMLDetailsElement>(null);
+
+  useEffect(() => {
+    if (backend.state !== "connected" || freshStartChecked.current) return;
+    let active = true;
+    void window.electronApi.mediaRequest<{ start_fresh_on_launch: boolean }>("/media/workspace/config").then((config) => {
+      if (!active) return;
+      if (config.start_fresh_on_launch) {
+        localStorage.clear();
+        setAutoAdvance(true);
+      }
+      freshStartChecked.current = true;
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [backend.state]);
+
+  const resetWorkspace = async () => {
+    if (workspaceResetBusy) return;
+    setWorkspaceResetBusy(true);
+    setWorkspaceResetError("");
+    try {
+      await window.electronApi.mediaRequest("/media/workspace/reset", "POST", {});
+      localStorage.clear();
+      window.location.reload();
+    } catch (err) {
+      setWorkspaceResetError(err instanceof Error ? err.message : "Could not reset the workspace.");
+    } finally {
+      setWorkspaceResetBusy(false);
+    }
+  };
   const executionCooldownTimer = useRef<number | null>(null);
   const previousMediaStatuses = useRef<Record<string, string>>({});
   const previousExecutionStatuses = useRef<Record<string, string>>({});
@@ -164,6 +196,7 @@ export function App() {
   }, [executionJobs, advanceWithFlash]);
   const [pinnedScenes, setPinnedScenes] = useState<PinnedSceneNote[]>([]);
   const [pinnedTranscript, setPinnedTranscript] = useState<PinnedTranscriptNote[]>([]);
+  const [segmentActions, setSegmentActions] = useState<Record<string, "keep" | "cut" | "mute">>({});
 
   const loadLibrary = useCallback(async () => {
     const b = await window.electronApi.getBackendStatus();
@@ -591,16 +624,28 @@ export function App() {
     }
   };
 
-  const autoRenderPlan = async (revisionId: string, settings: { brand_theme: "the_pod_studio" | "the_audio_studio"; caption_preset: "off" | "editorial_mixed" | "bold_condensed" | "clean_minimal" | "handwritten_accent" | "brand_pill"; hook_text: string; music_mode: "none" | "duck" | "overlay"; music_path: string | null; normalize_audio: boolean; lut_path: string | null; logo_path: string | null; intro_path: string | null; outro_path: string | null; punch_in_zooms: boolean; show_waveform: boolean; sfx_path: string | null }) => {
+  const autoRenderPlan = async (revisionId: string, settings: Record<string, unknown>) => {
     if (!projectId) throw new Error("Choose a project before starting a local render.");
     const started = await window.electronApi.mediaRequest<{ job_id: string }>(`/media/projects/${projectId}/render-reel`, "POST", { revision_id: revisionId, ...settings });
     for (let attempt = 0; attempt < 3600; attempt += 1) {
-      const status = await window.electronApi.mediaRequest<{ status: string; output_path: string | null; duration_s: number | null; warnings: string[]; error: string | null }>(`/media/projects/${projectId}/render-reel/${started.job_id}`);
-      if (status.status === "completed" && status.output_path && status.duration_s !== null) return { output_path: status.output_path, duration_s: status.duration_s, warnings: status.warnings ?? [] };
+      const status = await window.electronApi.mediaRequest<{ status: string; output_path: string | null; duration_s: number | null; warnings: string[]; summary?: { original_duration_s: number; final_duration_s: number; cut_seconds: number; pause_cut_seconds: number; muted_segments_count: number }; error: string | null }>(`/media/projects/${projectId}/render-reel/${started.job_id}`);
+      if (status.status === "completed" && status.output_path && status.duration_s !== null) return { output_path: status.output_path, duration_s: status.duration_s, warnings: status.warnings ?? [], summary: status.summary };
       if (status.status === "failed") throw new Error(status.error || "FFmpeg could not finish this render.");
       await new Promise((resolve) => window.setTimeout(resolve, 1000));
     }
-    throw new Error("The render is still running. Check the project exports folder again in a few minutes.");
+    throw new Error("The render is still running. Check the output folder again in a few minutes.");
+  };
+
+  const manualRenderReel = async (clips: { source_media_id: string; start_s: number; end_s: number }[], settings: Record<string, unknown>) => {
+    if (!projectId) throw new Error("Choose a project before starting a local render.");
+    const started = await window.electronApi.mediaRequest<{ job_id: string }>(`/media/projects/${projectId}/render-reel`, "POST", { clips, ...settings });
+    for (let attempt = 0; attempt < 3600; attempt += 1) {
+      const status = await window.electronApi.mediaRequest<{ status: string; output_path: string | null; duration_s: number | null; warnings: string[]; summary?: { original_duration_s: number; final_duration_s: number; cut_seconds: number; pause_cut_seconds: number; muted_segments_count: number }; error: string | null }>(`/media/projects/${projectId}/render-reel/${started.job_id}`);
+      if (status.status === "completed" && status.output_path && status.duration_s !== null) return { output_path: status.output_path, duration_s: status.duration_s, warnings: status.warnings ?? [], summary: status.summary };
+      if (status.status === "failed") throw new Error(status.error || "FFmpeg could not finish this render.");
+      await new Promise((resolve) => window.setTimeout(resolve, 1000));
+    }
+    throw new Error("The render is still running. Check the output folder again in a few minutes.");
   };
 
   const linkPremiereProject = async () => {
@@ -762,7 +807,7 @@ export function App() {
         <header className="studio-header">
           <div className="studio-project"><span>/</span><select aria-label="Current project" value={projectId} onChange={(event) => void selectProject(event.target.value)}>{projects.map((project) => <option value={project.id} key={project.id}>{project.name}</option>)}</select><button type="button" className="tiny secondary" onClick={() => void addProject()}>New project</button></div>
           <div className={`connection-pill ${engine.connected ? "is-online" : "is-offline"}`} aria-live="polite"><i className="status-dot" />{engine.connected ? `Premiere · ${engine.project_name ?? "Project.prproj"}` : "Premiere Disconnected"}</div>
-          <details className="settings-drawer" ref={settingsDrawerRef}><summary aria-label="Settings and warnings" title="Settings and warnings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m19.4 13.5 1.1.9-1.1 1.9-1.3-.5a7.7 7.7 0 0 1-1.7 1l-.2 1.4h-2.2l-.4-1.3a7.5 7.5 0 0 1-2-.1l-.7 1.2-2-1 .4-1.4a7 7 0 0 1-1.3-1.5l-1.4.1-.6-2.1 1.2-.7a7.5 7.5 0 0 1 .1-2l-1.1-.8 1-2 1.4.4a7.1 7.1 0 0 1 1.6-1.2l-.1-1.4 2.1-.6.8 1.2a7 7 0 0 1 2 .1l.8-1.1 2 1-.4 1.4a7 7 0 0 1 1.2 1.6l1.4-.1.6 2.1-1.2.8a7 7 0 0 1-.1 1.9Z"/></svg></summary><div className="settings-drawer-body"><label className="auto-advance-setting"><input type="checkbox" checked={autoAdvance} onChange={(event) => { setAutoAdvance(event.target.checked); localStorage.setItem("thepod-auto-advance", String(event.target.checked)); }} /> Auto-Advance After Successful Steps</label><div className="status-row"><div className="status-card connected"><span className="status-dot"/><div><span className="status-label">Desktop app</span><strong>Operational</strong></div></div><div className={`status-card ${backend.state}`}><span className="status-dot"/><div><span className="status-label">Python backend</span><strong>{backend.state === "connected" ? `${backend.service} v${backend.version}` : backend.state === "starting" ? "Starting…" : backend.message}</strong></div></div><div className={`status-card ${openAiReady ? "connected" : "warning"}`}><span className="status-dot"/><div><span className="status-label">AI provider</span><strong>{openAiReady ? `OpenAI · ${editingPlanConfig?.model}` : "Plan Generation Optional"}</strong></div></div></div><details className="integration-details"><summary>Premiere and environment details</summary><p>{engine.message}</p><p>FFmpeg {tools?.ffmpeg.version ?? (tools?.ffmpeg.available ? "ready" : tools?.ffmpeg.error ?? "missing")} · FFprobe {tools?.ffprobe.version ?? (tools?.ffprobe.available ? "ready" : tools?.ffprobe.error ?? "missing")}</p></details></div></details>
+          <details className="settings-drawer" ref={settingsDrawerRef}><summary aria-label="Settings and warnings" title="Settings and warnings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m19.4 13.5 1.1.9-1.1 1.9-1.3-.5a7.7 7.7 0 0 1-1.7 1l-.2 1.4h-2.2l-.4-1.3a7.5 7.5 0 0 1-2-.1l-.7 1.2-2-1 .4-1.4a7 7 0 0 1-1.3-1.5l-1.4.1-.6-2.1 1.2-.7a7.5 7.5 0 0 1 .1-2l-1.1-.8 1-2 1.4.4a7.1 7.1 0 0 1 1.6-1.2l-.1-1.4 2.1-.6.8 1.2a7 7 0 0 1 2 .1l.8-1.1 2 1-.4 1.4a7 7 0 0 1 1.2 1.6l1.4-.1.6 2.1-1.2.8a7 7 0 0 1-.1 1.9Z"/></svg></summary><div className="settings-drawer-body"><label className="auto-advance-setting"><input type="checkbox" checked={autoAdvance} onChange={(event) => { setAutoAdvance(event.target.checked); localStorage.setItem("thepod-auto-advance", String(event.target.checked)); }} /> Auto-Advance After Successful Steps</label><div className="status-row"><div className="status-card connected"><span className="status-dot"/><div><span className="status-label">Desktop app</span><strong>Operational</strong></div></div><div className={`status-card ${backend.state}`}><span className="status-dot"/><div><span className="status-label">Python backend</span><strong>{backend.state === "connected" ? `${backend.service} v${backend.version}` : backend.state === "starting" ? "Starting…" : backend.message}</strong></div></div><div className={`status-card ${openAiReady ? "connected" : "warning"}`}><span className="status-dot"/><div><span className="status-label">AI provider</span><strong>{openAiReady ? `OpenAI · ${editingPlanConfig?.model}` : "Plan Generation Optional"}</strong></div></div></div><details className="integration-details"><summary>Premiere and environment details</summary><p>{engine.message}</p><p>FFmpeg {tools?.ffmpeg.version ?? (tools?.ffmpeg.available ? "ready" : tools?.ffmpeg.error ?? "missing")} · FFprobe {tools?.ffprobe.version ?? (tools?.ffprobe.available ? "ready" : tools?.ffprobe.error ?? "missing")}</p></details>{workspaceResetError && <ErrorNotice message={workspaceResetError} compact />}<button type="button" className="tiny secondary" onClick={() => void resetWorkspace()} disabled={workspaceResetBusy}>{workspaceResetBusy ? "Resetting workspace…" : "Reset workspace"}</button></div></details>
         </header>
 
         <div className="status-row legacy-status-row">
@@ -897,10 +942,15 @@ export function App() {
                       {job.attempts ? ` · Attempt ${job.attempts}` : ""}
                       {["running", "processing"].includes(job.status) && <span className="inline-spinner" aria-label="Job running" />}
                     </span>
-                    {job.progress_known ? (
+                    {job.progress_known && (!(["queued", "running", "processing"].includes(job.status)) || job.progress > 0) ? (
                       <>
                         <progress value={job.progress} max="100" />
-                        <b>{job.progress}%</b>
+                      </>
+                    ) : ["queued", "running", "processing"].includes(job.status) ? (
+                      <>
+                        <div className="job-progress-indeterminate" role="progressbar" aria-label={`${job.stage} in progress`} aria-valuetext={job.stage}>
+                          <span />
+                        </div>
                       </>
                     ) : (
                       <>
@@ -1011,7 +1061,7 @@ export function App() {
                   }
                 >
                   {transcript?.status === "completed"
-                    ? "Transcription complete"
+                    ? "Re-run transcript"
                     : transcript?.status === "processing" || transcript?.status === "queued"
                       ? "Transcribing…"
                       : transcript?.status === "failed"
@@ -1034,6 +1084,7 @@ export function App() {
                   <option value="translate">Translate speech to English (keep timestamps)</option>
                 </select>
               </label>}
+              {transcriptionConfig?.provider === "faster-whisper" && transcriptionTask === "translate" && transcriptionConfig.model.toLowerCase().includes("turbo") && <p className="section-help" role="note">The translate task is sent to the local model, but this large-v3-turbo setup returned Urdu during a local check. For English output, set <code>FASTER_WHISPER_MODEL=large-v3</code> and restart the app.</p>}
 
               {diarizationMode === "single_track" && !transcriptionConfig?.diarization?.configured && <p className="section-help" role="note">{transcriptionConfig?.diarization?.setup_note ?? "Speaker labels need optional pyannote.audio and an HF_TOKEN. Transcription still works; camera switching can use Wide shot."}</p>}
 
@@ -1095,18 +1146,34 @@ export function App() {
                         (segment) =>
                           !transcriptSearch || segment.text.toLocaleLowerCase().includes(transcriptSearch.toLocaleLowerCase())
                       )
-                      .map((segment, index) => (
-                        <article className="transcript-segment" key={`${segment.start_seconds}-${index}`}>
+                      .map((segment, index) => {
+                        const segIndex = transcript.segments.indexOf(segment);
+                        const segKey = `${selectedAssetId}:${segIndex}:${segment.start_seconds.toFixed(3)}:${segment.end_seconds.toFixed(3)}`;
+                        const action = segmentActions[segKey] ?? "keep";
+                        return (
+                        <article className={`transcript-segment ${action !== "keep" ? `seg-${action}` : ""}`} key={`${segment.start_seconds}-${index}`}>
                           <time>
                             {timecode(segment.start_seconds)} – {timecode(segment.end_seconds)}
                           </time>
                           <span className="speaker-tag">{segment.speaker_id ?? "Speaker"}</span>
                           <span>{segment.text}</span>
+                          <div className="segment-action-group" role="group" aria-label="Reel action for segment">
+                            {(["keep", "cut", "mute"] as const).map((mode) => (
+                              <button
+                                key={mode}
+                                type="button"
+                                className={`segment-action-btn ${mode} ${action === mode ? "active" : ""}`}
+                                onClick={() => setSegmentActions((current) => ({ ...current, [segKey]: mode }))}
+                              >
+                                {mode === "keep" ? "Keep" : mode === "cut" ? "Cut" : "Mute"}
+                              </button>
+                            ))}
+                          </div>
                           <button
                             type="button"
-                            className={`tiny ${pinnedTranscript.some((item) => item.id === `${selectedAssetId}:${transcript.segments.indexOf(segment)}`) ? "accent-active" : "secondary"}`}
+                            className={`tiny ${pinnedTranscript.some((item) => item.id === `${selectedAssetId}:${segIndex}`) ? "accent-active" : "secondary"}`}
                             onClick={() => togglePinTranscript({
-                              id: `${selectedAssetId}:${transcript.segments.indexOf(segment)}`,
+                              id: `${selectedAssetId}:${segIndex}`,
                               assetName: selectedAsset?.filename ?? "Media",
                               startSeconds: segment.start_seconds,
                               endSeconds: segment.end_seconds,
@@ -1114,10 +1181,11 @@ export function App() {
                               text: segment.text,
                             })}
                           >
-                            {pinnedTranscript.some((item) => item.id === `${selectedAssetId}:${transcript.segments.indexOf(segment)}`) ? "Selected for prompt ✓" : "+ Use in prompt"}
+                            {pinnedTranscript.some((item) => item.id === `${selectedAssetId}:${segIndex}`) ? "Selected for prompt ✓" : "+ Use in prompt"}
                           </button>
                         </article>
-                      ))}
+                        );
+                      })}
                   </div>
 
                   {transcript.words.length > 0 && (
@@ -1255,6 +1323,11 @@ export function App() {
               onCompareRevision={(id) => setCompareRevisionId(id)}
               compareRevision={compareRevision}
               assets={assets}
+              projectId={projectId}
+              assetThumbnails={thumbs}
+              segmentActions={segmentActions}
+              onSegmentActionChange={(key, action) => setSegmentActions((current) => ({ ...current, [key]: action }))}
+              onBulkSegmentActions={(updates) => setSegmentActions((current) => ({ ...current, ...updates }))}
               engine={engine}
               premiereProjectLink={premiereProjectLink}
               executionJobs={executionJobs}
@@ -1280,6 +1353,7 @@ export function App() {
               onLinkPremiereProject={() => void linkPremiereProject()}
               onExecutePlan={(revisionId, introAssetId, outroAssetId) => void executePlan(revisionId, introAssetId, outroAssetId)}
               onAutoRender={autoRenderPlan}
+              onManualRender={manualRenderReel}
               executionError={step4Error}
               executionBusy={executionBusy}
               executionCooldownSeconds={executionCooldownSeconds}

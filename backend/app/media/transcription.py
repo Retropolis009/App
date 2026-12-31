@@ -4,6 +4,9 @@ import json
 import logging
 import mimetypes
 import os
+import subprocess
+import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -14,6 +17,7 @@ from urllib.request import Request, urlopen
 from app.config import (FASTER_WHISPER_COMPUTE_TYPE, FASTER_WHISPER_DEVICE,
                         FASTER_WHISPER_MODEL, FASTER_WHISPER_TASK,
                         TRANSCRIPTION_LANGUAGE, load_local_env)
+from app.media.probe import tool_path
 
 load_local_env()
 logger = logging.getLogger(__name__)
@@ -132,10 +136,57 @@ class FasterWhisperProvider:
         self.compute_type = FASTER_WHISPER_COMPUTE_TYPE or "int8"
         self.task = FASTER_WHISPER_TASK if FASTER_WHISPER_TASK in {"transcribe", "translate"} else "transcribe"
         self._loaded_model = None
+        self._dll_directory_handles: list[Any] = []
+        self._dll_search_prepared = False
+
+    def _prepare_windows_cuda_dlls(self) -> None:
+        if os.name != "nt" or self._dll_search_prepared:
+            return
+        site_packages = Path(sys.prefix) / "Lib" / "site-packages"
+        directories = [site_packages / "nvidia" / package / "bin" for package in ("cublas", "cudnn")]
+        existing = os.environ.get("PATH", "").split(os.pathsep)
+        normalized = {os.path.normcase(item) for item in existing if item}
+        added: list[str] = []
+        for directory in directories:
+            if not directory.is_dir():
+                continue
+            value = str(directory)
+            if os.path.normcase(value) not in normalized:
+                added.append(value)
+                normalized.add(os.path.normcase(value))
+            try:
+                self._dll_directory_handles.append(os.add_dll_directory(value))
+            except (AttributeError, OSError) as error:
+                logger.warning("Could not add CUDA DLL search directory %s: %s", value, error)
+        if added:
+            os.environ["PATH"] = os.pathsep.join([*added, *existing])
+        self._dll_search_prepared = True
+
+    @staticmethod
+    def _decode_audio_with_ffmpeg(path: Path):
+        import numpy as np
+
+        if not path.is_file():
+            raise TranscriptionError(f"Audio or video file is missing: {path}")
+        with tempfile.TemporaryDirectory(prefix="thepod-whisper-decode-") as temporary_directory:
+            decoded_path = Path(temporary_directory) / "audio-16khz-mono.f32le"
+            command = [tool_path("ffmpeg"), "-nostdin", "-v", "error", "-y", "-i", str(path), "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_f32le", "-f", "f32le", str(decoded_path)]
+            try:
+                result = subprocess.run(command, capture_output=True, timeout=3600)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise TranscriptionError(f"FFmpeg could not decode the media for local transcription: {error}") from error
+            if result.returncode or not decoded_path.is_file():
+                detail = result.stderr.decode("utf-8", errors="replace").strip()[-1000:]
+                raise TranscriptionError(detail or "FFmpeg could not decode an audio track for local transcription.")
+            audio = np.fromfile(decoded_path, dtype=np.float32)
+            if audio.size == 0:
+                raise TranscriptionError("FFmpeg decoded an empty audio track for local transcription.")
+            return audio
 
     @property
     def configured(self) -> bool:
         try:
+            self._prepare_windows_cuda_dlls()
             import faster_whisper  # noqa: F401
             return True
         except ImportError:
@@ -144,10 +195,19 @@ class FasterWhisperProvider:
     def transcribe_file(self, path: Path, language: str | None = None, task: str | None = None) -> dict[str, Any]:
         language = language or TRANSCRIPTION_LANGUAGE or None
         selected_task = task if task in {"transcribe", "translate"} else self.task
+        audio = self._decode_audio_with_ffmpeg(path)
         try:
+            self._prepare_windows_cuda_dlls()
             from faster_whisper import WhisperModel
         except ImportError as error:
             raise TranscriptionError("Local transcription needs faster-whisper. Install it in the backend environment or set OPENAI_TRANSCRIPTION_PROVIDER=openai.") from error
+        if self.device == "auto":
+            try:
+                import ctranslate2
+                self.device = "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
+            except Exception as error:
+                logger.warning("Could not detect a CUDA device; using CPU int8 transcription. Details: %s", error)
+                self.device, self.compute_type = "cpu", "int8"
         if self._loaded_model is None:
             try:
                 self._loaded_model = WhisperModel(self.model, device=self.device, compute_type=self.compute_type)
@@ -161,16 +221,19 @@ class FasterWhisperProvider:
                 except Exception as cpu_error:
                     raise TranscriptionError(f"Could not load the local speech model on GPU or CPU: {cpu_error}") from cpu_error
         try:
-            segments, info = self._loaded_model.transcribe(str(path), language=language, task=selected_task, word_timestamps=True, vad_filter=False)
+            segments, info = self._loaded_model.transcribe(audio, language=language, task=selected_task, word_timestamps=True, vad_filter=False)
             segment_values = list(segments)
         except Exception as error:
             if self.device == "cpu":
                 raise TranscriptionError(f"Local transcription failed: {error}") from error
             logger.warning("GPU transcription failed; retrying locally on CPU with int8. This transcription will be slower. Details: %s", error)
             self.device, self.compute_type = "cpu", "int8"
-            self._loaded_model = WhisperModel(self.model, device="cpu", compute_type="int8")
-            segments, info = self._loaded_model.transcribe(str(path), language=language, task=selected_task, word_timestamps=True, vad_filter=False)
-            segment_values = list(segments)
+            try:
+                self._loaded_model = WhisperModel(self.model, device="cpu", compute_type="int8")
+                segments, info = self._loaded_model.transcribe(audio, language=language, task=selected_task, word_timestamps=True, vad_filter=False)
+                segment_values = list(segments)
+            except Exception as cpu_error:
+                raise TranscriptionError(f"Local transcription failed on GPU and CPU fallback: {cpu_error}") from cpu_error
         segment_rows, word_rows, text_rows = [], [], []
         for segment in segment_values:
             text_rows.append(segment.text.strip())

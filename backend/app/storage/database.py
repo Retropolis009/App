@@ -157,7 +157,14 @@ class Database:
                         revision INTEGER NOT NULL, status TEXT NOT NULL, progress INTEGER NOT NULL DEFAULT 0,
                         error TEXT, attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
                         started_at TEXT, finished_at TEXT, updated_at TEXT NOT NULL,
-                        final_approval_status TEXT NOT NULL DEFAULT 'pending'
+                        final_approval_status TEXT NOT NULL DEFAULT 'pending', warnings_json TEXT NOT NULL DEFAULT '[]'
+                    );
+                    CREATE TABLE IF NOT EXISTS reel_render_jobs (
+                        id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                        status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed')),
+                        stage_note TEXT NOT NULL DEFAULT 'Queued', output_path TEXT, duration_s REAL,
+                        warnings_json TEXT NOT NULL DEFAULT '[]', summary_json TEXT NOT NULL DEFAULT '{}', error TEXT,
+                        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
                     );
                     CREATE UNIQUE INDEX IF NOT EXISTS idx_execution_active_revision ON execution_jobs(revision_id)
                         WHERE status IN ('queued','preparing','waiting_for_engine','executing','paused');
@@ -219,6 +226,8 @@ class Database:
                 job_columns = {row["name"] for row in db.execute("PRAGMA table_info(execution_jobs)")}
                 if "final_approval_status" not in job_columns:
                     db.execute("ALTER TABLE execution_jobs ADD COLUMN final_approval_status TEXT NOT NULL DEFAULT 'pending'")
+                if "warnings_json" not in job_columns:
+                    db.execute("ALTER TABLE execution_jobs ADD COLUMN warnings_json TEXT NOT NULL DEFAULT '[]'")
                 now = utc_now()
                 interrupted = db.execute("SELECT id,execution_job_id,execution_operation_id,status FROM engine_commands WHERE status IN ('queued','running') AND execution_job_id IS NOT NULL").fetchall()
                 for command in interrupted:
@@ -232,6 +241,10 @@ class Database:
                 db.execute("UPDATE execution_operations SET status='failed',error='Backend restarted while the Premiere operation was running; outcome is uncertain and it was not repeated.',updated_at=? WHERE status='running' AND job_id IN (SELECT id FROM execution_jobs WHERE status IN ('queued','preparing','waiting_for_engine','executing'))", (now,))
                 db.execute("UPDATE execution_operations SET status='blocked',error='Backend restarted before this operation was dispatched.',updated_at=? WHERE status='queued' AND job_id IN (SELECT id FROM execution_jobs WHERE status IN ('queued','preparing','waiting_for_engine','executing'))", (now,))
                 db.execute("UPDATE execution_jobs SET status='failed',error='Backend restarted while execution was active; no operation was repeated.',finished_at=?,updated_at=? WHERE status IN ('queued','preparing','waiting_for_engine','executing')", (now, now))
+                reel_columns = {row["name"] for row in db.execute("PRAGMA table_info(reel_render_jobs)")}
+                if "summary_json" not in reel_columns:
+                    db.execute("ALTER TABLE reel_render_jobs ADD COLUMN summary_json TEXT NOT NULL DEFAULT '{}'")
+                db.execute("UPDATE reel_render_jobs SET status='failed',error='Interrupted by backend restart',stage_note='Interrupted by backend restart',updated_at=? WHERE status IN ('queued','running')", (now,))
             self._initialized = True
 
     def connect(self) -> sqlite3.Connection:
@@ -240,6 +253,22 @@ class Database:
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA journal_mode = WAL")
         return connection
+
+    def reset_workspace(self) -> list[str]:
+        """Clear app records only; source media and rendered files live outside SQLite."""
+        tables = (
+            "delivery_history", "quality_reviews", "quality_reports",
+            "execution_operations", "engine_commands", "execution_jobs",
+            "editing_plan_revisions", "editing_requests", "reel_render_jobs",
+            "visual_analyses", "transcripts", "processing_jobs", "analysis_results",
+            "project_media", "premiere_project_links", "media_assets", "projects", "settings",
+        )
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            source_paths = [row["original_path"] for row in db.execute("SELECT original_path FROM media_assets").fetchall()]
+            for table in tables:
+                db.execute(f"DELETE FROM {table}")
+        return source_paths
 
     def create_project(self, name: str) -> dict[str, Any]:
         project_id = str(uuid4())
@@ -469,7 +498,7 @@ class Database:
         with self.connect() as db:
             db.execute("UPDATE editing_plan_revisions SET job_id=?,updated_at=? WHERE id=?", (job_id, utc_now(), revision_id))
 
-    def create_execution_job(self, revision_id: str, revision: int, operations: list[dict[str, Any]], supported_kinds: set[str] | None = None) -> dict[str, Any]:
+    def create_execution_job(self, revision_id: str, revision: int, operations: list[dict[str, Any]], supported_kinds: set[str] | None = None, warnings: list[str] | None = None) -> dict[str, Any]:
         now, job_id = utc_now(), str(uuid4())
         supported_kinds = supported_kinds or set()
         unsupported = [op["kind"] for op in operations if op["kind"] not in supported_kinds]
@@ -479,13 +508,60 @@ class Database:
             active = db.execute("SELECT id FROM execution_jobs WHERE revision_id=? AND status IN ('queued','preparing','waiting_for_engine','executing','paused')", (revision_id,)).fetchone()
             if active:
                 return self.get_execution_job(active["id"])  # type: ignore[return-value]
-            db.execute("INSERT INTO execution_jobs(id,revision_id,revision,status,error,created_at,finished_at,updated_at) VALUES(?,?,?,?,?,?,?,?)", (job_id, revision_id, revision, status, error, now, now if unsupported else None, now))
+            db.execute("INSERT INTO execution_jobs(id,revision_id,revision,status,error,created_at,finished_at,updated_at,warnings_json) VALUES(?,?,?,?,?,?,?,?,?)", (job_id, revision_id, revision, status, error, now, now if unsupported else None, now, json.dumps(warnings or [])))
             for index, op in enumerate(operations):
                 is_supported = op["kind"] in supported_kinds
                 op_status = "queued" if is_supported else "unsupported"
                 op_error = None if is_supported else "No implemented Premiere handler is available for this operation."
                 db.execute("INSERT INTO execution_operations(id,job_id,ordinal,kind,parameters_json,dependencies_json,source_refs_json,status,supported,error,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (op["id"], job_id, index, op["kind"], json.dumps(op["parameters"]), json.dumps(op["dependencies"]), json.dumps(op["source_refs"]), op_status, int(is_supported), op_error, now, now))
         return self.get_execution_job(job_id)  # type: ignore[return-value]
+
+    def create_reel_render_job(self, project_id: str) -> dict[str, Any]:
+        job_id, now = str(uuid4()), utc_now()
+        with self.connect() as db:
+            db.execute("INSERT INTO reel_render_jobs(id,project_id,status,stage_note,created_at,updated_at) VALUES(?,?,'queued','Queued',?,?)", (job_id, project_id, now, now))
+        return self.get_reel_render_job(job_id) or {}
+
+    def update_reel_render_job(self, job_id: str, *, status: str | None = None, stage_note: str | None = None, output_path: str | None = None, duration_s: float | None = None, warnings: list[str] | None = None, summary: dict[str, Any] | None = None, error: str | None = None) -> None:
+        updates: list[str] = ["updated_at=?"]
+        values: list[Any] = [utc_now()]
+        for column, value in (("status", status), ("stage_note", stage_note), ("output_path", output_path), ("duration_s", duration_s), ("error", error)):
+            if value is not None:
+                updates.append(f"{column}=?")
+                values.append(value)
+        if warnings is not None:
+            updates.append("warnings_json=?")
+            values.append(json.dumps(warnings, ensure_ascii=False))
+        if summary is not None:
+            updates.append("summary_json=?")
+            values.append(json.dumps(summary, ensure_ascii=False))
+        values.append(job_id)
+        with self.connect() as db:
+            db.execute(f"UPDATE reel_render_jobs SET {', '.join(updates)} WHERE id=?", values)
+
+    def get_reel_render_job(self, job_id: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM reel_render_jobs WHERE id=?", (job_id,)).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        item["job_id"] = item["id"]
+        item["warnings"] = json.loads(item.pop("warnings_json") or "[]")
+        raw_summary = item.pop("summary_json", "{}")
+        item["summary"] = json.loads(raw_summary or "{}") if raw_summary else {}
+        return item
+
+    def get_project_reel_render_job(self, project_id: str, job_id: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM reel_render_jobs WHERE project_id=? AND id=?", (project_id, job_id)).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        item["job_id"] = item["id"]
+        item["warnings"] = json.loads(item.pop("warnings_json") or "[]")
+        raw_summary = item.pop("summary_json", "{}")
+        item["summary"] = json.loads(raw_summary or "{}") if raw_summary else {}
+        return item
 
     def get_execution_plan_context(self, revision_id: str) -> dict[str, Any] | None:
         with self.connect() as db:
@@ -532,6 +608,7 @@ class Database:
             ops = db.execute("SELECT * FROM execution_operations WHERE job_id=? ORDER BY ordinal", (job_id,)).fetchall()
         if not row: return None
         job = dict(row)
+        job["warnings"] = json.loads(job.pop("warnings_json", "[]") or "[]")
         job["operations"] = [{**dict(op), "parameters": json.loads(op["parameters_json"]), "dependencies": json.loads(op["dependencies_json"]), "source_refs": json.loads(op["source_refs_json"]), "result": json.loads(op["result_json"]) if op["result_json"] else None, "supported": bool(op["supported"])} for op in ops]
         return job
 

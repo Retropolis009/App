@@ -42,7 +42,13 @@ def run_ffmpeg(arguments: list[str], duration: float | None = None, on_progress:
         raise RuntimeError("FFmpeg operation exceeded the 60 minute processing limit.")
     output = "\n".join(tail)
     if code:
-        raise RuntimeError((output.strip() or f"FFmpeg failed with exit code {code}.")[-1200:])
+        progress_prefixes = (
+            "frame=", "fps=", "stream_", "bitrate=", "total_size=",
+            "out_time", "dup_frames=", "drop_frames=", "speed=", "progress=",
+        )
+        non_progress = [line for line in tail if not line.startswith(progress_prefixes)]
+        summary = "\n".join(non_progress).strip() or f"FFmpeg failed with exit code {code}."
+        raise RuntimeError(summary[-1200:])
     return output
 
 
@@ -66,14 +72,14 @@ def detect_scenes(source: Path, threshold: float = 0.35, duration: float | None 
 def extract_keyframes(source: Path, output_dir: Path, threshold: float = 0.35, duration: float | None = None, on_progress: Callable[[int], None] | None = None) -> list[str]:
     output_dir.mkdir(parents=True, exist_ok=True)
     pattern = str(output_dir / "keyframe-%04d.jpg")
-    run_ffmpeg(["-y", "-i", str(source), "-vf", f"select='gt(scene,{threshold})',scale=480:-2", "-fps_mode", "vfr", pattern], duration, on_progress)
+    run_ffmpeg(["-y", "-i", str(source), "-vf", f"select='gt(scene,{threshold})',scale=480:-2:out_range=full,format=yuvj420p", "-fps_mode", "vfr", "-pix_fmt", "yuvj420p", pattern], duration, on_progress)
     return [str(p) for p in sorted(output_dir.glob("keyframe-*.jpg"))]
 
 
 def extract_frame(source: Path, output: Path, timestamp: float) -> Path:
     """Extract one supplemental representative frame locally with FFmpeg."""
     output.parent.mkdir(parents=True, exist_ok=True)
-    run_ffmpeg(["-y", "-ss", f"{max(0.0, timestamp):.6f}", "-i", str(source), "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "4", str(output)])
+    run_ffmpeg(["-y", "-ss", f"{max(0.0, timestamp):.6f}", "-i", str(source), "-frames:v", "1", "-vf", "scale=480:-2:out_range=full,format=yuvj420p", "-pix_fmt", "yuvj420p", "-q:v", "4", str(output)])
     if not output.is_file() or output.stat().st_size == 0:
         raise RuntimeError("FFmpeg could not extract the opening scene frame.")
     return output

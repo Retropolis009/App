@@ -227,6 +227,7 @@ export type ExecutionJob = {
   progress: number;
   error: string | null;
   final_approval_status: string;
+  warnings?: string[];
   operations: { id: string; kind: string; status: string; supported: boolean; error: string | null; result: Record<string, unknown> | null }[];
   readiness?: { ready: boolean; reason: string };
 };

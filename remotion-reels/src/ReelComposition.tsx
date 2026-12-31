@@ -1,4 +1,4 @@
-import { Img, OffthreadVideo, interpolate, spring, useCurrentFrame, useVideoConfig } from "remotion";
+import { Img, OffthreadVideo, interpolate, spring, staticFile, useCurrentFrame, useVideoConfig } from "remotion";
 import type { CSSProperties, FC } from "react";
 import { brandThemes, type BrandThemeId } from "./brandThemes";
 import { captionPresets, type CaptionPresetId } from "./captionPresets";
@@ -18,8 +18,6 @@ export type ReelProps = {
   height: number;
 };
 
-const localFileUrl = (path: string) => path.startsWith("file://") ? path : `file:///${path.replace(/\\/g, "/").replace(/^\//, "")}`;
-
 export const ReelComposition: FC<ReelProps> = ({ baseVideoPath, words, brandTheme, captionPreset, hookText, logoPath, showWaveform }) => {
   const frame = useCurrentFrame();
   const { fps, width, height, durationInFrames } = useVideoConfig();
@@ -34,12 +32,12 @@ export const ReelComposition: FC<ReelProps> = ({ baseVideoPath, words, brandThem
   const hookOpacity = interpolate(frame, [0, 8, 3 * fps - 8, 3 * fps], [0, 1, 1, 0], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
 
   return <div style={{ position: "absolute", inset: 0, background: theme.background, overflow: "hidden", color: theme.foreground }}>
-    <OffthreadVideo src={localFileUrl(baseVideoPath)} style={{ width, height, objectFit: "cover" }} />
+    <OffthreadVideo src={staticFile(baseVideoPath)} style={{ width, height, objectFit: "cover" }} />
     <div style={{ position: "absolute", top: 0, left: 0, right: 0, height: Math.max(5, height * 0.004), background: "rgba(255,255,255,.22)" }}>
       <div style={{ height: "100%", width: `${barWidth}%`, background: theme.primary }} />
     </div>
     {logoPath && <div style={{ position: "absolute", top: height * 0.045, [theme.logoCorner]: width * 0.055, width: width * 0.14, height: width * 0.14, borderRadius: theme.logoShape === "circle" ? "50%" : 18, background: "rgba(15,15,18,.58)", border: `2px solid ${theme.primary}`, display: "grid", placeItems: "center", padding: 8, overflow: "hidden" } as CSSProperties}>
-      <Img src={localFileUrl(logoPath)} style={{ width: "100%", height: "100%", objectFit: "contain", opacity: 0.78 }} />
+      <Img src={staticFile(logoPath)} style={{ width: "100%", height: "100%", objectFit: "contain", opacity: 0.78 }} />
     </div>}
     {hookText.trim() && frame < 3 * fps && <div style={{ position: "absolute", top: height * 0.105, left: "8%", right: "8%", display: "flex", justifyContent: "center", opacity: hookOpacity, transform: `translateY(${interpolate(hookOpacity, [0, 1], [12, 0])}px)` }}>
       <div style={{ maxWidth: "100%", borderRadius: 999, background: "rgba(14,14,18,.78)", border: `1px solid ${theme.primary}`, padding: `${height * 0.012}px ${width * 0.05}px`, color: "#fff", fontFamily: "Arial, sans-serif", fontSize: width * 0.045, fontWeight: 750, textAlign: "center", boxShadow: "0 8px 32px rgba(0,0,0,.32)" }}>{hookText}</div>

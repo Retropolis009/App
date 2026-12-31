@@ -4,8 +4,8 @@
   "private": true,
   "description": "Optional local animated overlay renderer for ThePodProduction reels",
   "scripts": {
-    "render": "remotion render src/index.tsx ReelOverlay",
-    "studio": "remotion studio src/index.tsx",
+    "render": "remotion render src/Root.tsx ReelOverlay",
+    "studio": "remotion studio src/Root.tsx",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

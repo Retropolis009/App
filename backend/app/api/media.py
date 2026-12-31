@@ -1,16 +1,20 @@
 from pathlib import Path
 import math
+import logging
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from app.config import START_FRESH_ON_LAUNCH
 from app.media.probe import tool_status
 from app.media.editing_plan_provider import EditingPlanError, OpenAIEditingPlanProvider
 from app.media.service import database, media_service
 from app.media.sync import analyze_sync
 from app.media.transcription_pipeline import transcript_to_srt
+from app.media.reel_renderer import detect_face_crop_percent
 
 router = APIRouter(prefix="/media", tags=["media"])
+logger = logging.getLogger(__name__)
 
 class ProjectRequest(BaseModel): name: str = Field(min_length=1, max_length=120)
 class ImportRequest(BaseModel): paths: list[str] = Field(min_length=1, max_length=500)
@@ -53,6 +57,16 @@ def _with_transcript_evidence(request: dict):
 @router.get("/projects")
 def projects(): return database.list_projects()
 
+@router.get("/workspace/config")
+def workspace_config(): return {"start_fresh_on_launch": START_FRESH_ON_LAUNCH}
+
+@router.post("/workspace/reset")
+def reset_workspace():
+    protected_sources = database.reset_workspace()
+    media_service.clear_generated_workspace_cache(protected_sources)
+    project = database.ensure_default_project()
+    return {"project": project, "projects": database.list_projects()}
+
 @router.get("/tools")
 def media_tools(): return {"ffmpeg": tool_status("ffmpeg"), "ffprobe": tool_status("ffprobe")}
 
@@ -85,6 +99,7 @@ def remove_project_asset(project_id: str, asset_id: str):
         if not database.remove_project_asset(project_id, asset_id): raise HTTPException(404, "Media was not found in this project.")
     except RuntimeError as error:
         raise HTTPException(409, str(error)) from error
+    media_service.get_sync(project_id)
     return {"removed": True, "asset_id": asset_id, "source_file_preserved": True}
 
 @router.get("/projects/{project_id}/sync")
@@ -102,9 +117,21 @@ def sync_project(project_id: str, body: SyncRequest):
     if not database.get_project(project_id): raise HTTPException(404, "Project not found.")
     assets = database.list_media(project_id)
     by_id = {asset["id"]: asset for asset in assets}
-    if any(asset_id not in by_id for asset_id in body.asset_ids): raise HTTPException(422, "All sync assets must belong to this project.")
-    selected = [by_id[asset_id] for asset_id in dict.fromkeys(body.asset_ids)]
+    requested_ids = list(dict.fromkeys([*body.asset_ids, *([body.master_asset_id] if body.master_asset_id else [])]))
+    if any(asset_id not in by_id for asset_id in requested_ids): raise HTTPException(422, "All sync assets must belong to this project.")
+    if body.master_asset_id and not (by_id[body.master_asset_id].get("metadata") or {}).get("has_audio"):
+        raise HTTPException(422, "Choose a master audio asset with an audio track from this project.")
+    selected = [by_id[asset_id] for asset_id in requested_ids]
     try:
+        audio_ids = {asset["id"] for asset in selected if (asset.get("metadata") or {}).get("has_audio")}
+        pending_audio = [job["filename"] for job in database.list_jobs(project_id)
+                         if job["asset_id"] in audio_ids
+                         and job["status"] in {"queued", "running", "processing"}
+                         and (job.get("stage") in {"Audio extraction", "Preparing extracted audio", "queued"}
+                              or database.get_analysis_results(job["asset_id"]).get("audio_extraction", {}).get("status") != "complete")]
+        if pending_audio:
+            names = ", ".join(dict.fromkeys(pending_audio))
+            raise HTTPException(409, f"Audio is still being extracted for {names}. Wait for media processing to finish, then analyze sync again.")
         master_id = body.master_asset_id
         if master_id is None:
             # Deterministic automatic choice: prefer an audio-only recorder, then longest 48 kHz source.
@@ -119,8 +146,14 @@ def sync_project(project_id: str, body: SyncRequest):
         result = analyze_sync(selected, master_id, max_search_seconds=body.max_search_seconds, cache_dir=media_service.sync_dir / "audio-cache", correct_drift=body.correct_drift)
         media_service.save_sync(project_id, result)
         return result
+    except HTTPException:
+        raise
     except (ValueError, RuntimeError, ModuleNotFoundError) as error:
         raise HTTPException(422, str(error)) from error
+    except Exception as error:
+        logger.exception("Unexpected sync analysis failure for project %s", project_id)
+        detail = str(error).strip() or "No additional details were provided."
+        raise HTTPException(500, f"Sync analysis failed ({type(error).__name__}): {detail}") from error
 
 @router.post("/projects/{project_id}/sync/override")
 def override_sync(project_id: str, body: SyncOverrideRequest):
@@ -250,6 +283,18 @@ def thumbnail(asset_id: str):
     path = Path(asset["thumbnail_path"]) if asset and asset.get("thumbnail_path") else None
     if not path or not path.is_file(): raise HTTPException(404, "Thumbnail unavailable.")
     return FileResponse(path, media_type="image/jpeg")
+
+@router.get("/projects/{project_id}/assets/{asset_id}/face-crop")
+def face_crop_preview(project_id: str, asset_id: str, aspect_ratio: str = Query("9:16"), start_s: float = Query(0, ge=0), end_s: float | None = Query(None, gt=0)):
+    if aspect_ratio not in {"9:16", "1:1"}:
+        raise HTTPException(422, "Face-centered crop preview supports 9:16 or 1:1 output.")
+    asset = database.get_asset(asset_id)
+    if not database.get_project(project_id) or not asset or not database.project_has_asset(project_id, asset_id):
+        raise HTTPException(404, "Video clip was not found in this project.")
+    if asset.get("media_kind") != "video":
+        raise HTTPException(422, "Face-centered crop preview needs a video clip.")
+    crop_x_percent = detect_face_crop_percent(Path(asset["original_path"]), aspect_ratio, start_s, end_s)
+    return {"crop_x_percent": crop_x_percent, "detected": crop_x_percent is not None}
 
 @router.get("/projects/{project_id}/assets/{asset_id}/visual-frames/{scene_index}")
 def visual_frame(project_id: str, asset_id: str, scene_index: int):
